@@ -102,8 +102,8 @@ impl DriveView {
                 _ => {}
             }),
             cx.subscribe_in(&transfers, window, |this, _, event, window, cx| {
-                if let TransfersEvent::Uploaded { folder } = event
-                    && this.table.read(cx).delegate().is_showing(folder)
+                if let TransfersEvent::UploadsSettled { folders } = event
+                    && folders.iter().any(|folder| this.table.read(cx).delegate().is_showing(folder))
                 {
                     this.reload(window, cx);
                 }
@@ -132,6 +132,28 @@ impl DriveView {
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.table.update(cx, |table, cx| table.delegate_mut().reload(window, cx));
+    }
+
+    /// Called when the page is shown again; catches up with changes made elsewhere in the app.
+    pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.table.read(cx).delegate().is_outdated() {
+            self.reload(window, cx);
+        }
+    }
+
+    fn patch(&mut self, ids: &[String], change: impl Fn(&mut Entry), cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().patch(ids, change);
+            cx.notify();
+        });
+    }
+
+    fn remove(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().remove(ids);
+            table.clear_selection(cx);
+            cx.notify();
+        });
     }
 
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -177,7 +199,7 @@ impl DriveView {
     }
 
     fn refresh(&mut self, _: &Refresh, window: &mut Window, cx: &mut Context<Self>) {
-        self.reload(window, cx);
+        self.table.update(cx, |table, cx| table.delegate_mut().refresh(window, cx));
     }
 
     fn go_up(&mut self, _: &GoUp, window: &mut Window, cx: &mut Context<Self>) {
@@ -255,26 +277,40 @@ impl DriveView {
         let id = entry.id;
         self.prompt_name("重命名", "重命名", entry.name, window, cx, move |this, name, window, cx| {
             let (client, id) = (this.client.clone(), id.clone());
-            ui::request(window, cx, async move { client.rename(&id, &name).await }, |this, (), window, cx| {
-                this.reload(window, cx)
-            });
+            ui::request(
+                window,
+                cx,
+                {
+                    let (id, name) = (id.clone(), name.clone());
+                    async move { client.rename(&id, &name).await }
+                },
+                move |this, (), _, cx| this.patch(&[id], |entry| entry.name = name.clone(), cx),
+            );
         });
     }
 
     fn toggle_star(&mut self, _: &ToggleStar, window: &mut Window, cx: &mut Context<Self>) {
         let entries = self.selection(cx);
         let starred = !entries.iter().all(|entry| entry.starred);
+        let ids: Vec<String> = entries
+            .into_iter()
+            .filter(|entry| entry.starred != starred)
+            .map(|entry| entry.id)
+            .collect();
         let client = self.client.clone();
         ui::request(
             window,
             cx,
-            async move {
-                for entry in entries {
-                    client.star(&entry.id, starred).await?;
+            {
+                let ids = ids.clone();
+                async move {
+                    for id in &ids {
+                        client.star(id, starred).await?;
+                    }
+                    Ok(())
                 }
-                Ok(())
             },
-            |this, (), window, cx| this.reload(window, cx),
+            move |this, (), _, cx| this.patch(&ids, |entry| entry.starred = starred, cx),
         );
     }
 
@@ -301,9 +337,15 @@ impl DriveView {
                     let (ids, parent) = (ids.clone(), parent.clone());
                     view.update(cx, |this, cx| {
                         let client = this.client.clone();
-                        ui::request(window, cx, async move { client.delete(&ids, &parent).await }, |this, (), window, cx| {
-                            this.reload(window, cx)
-                        });
+                        ui::request(
+                            window,
+                            cx,
+                            {
+                                let ids = ids.clone();
+                                async move { client.delete(&ids, &parent).await }
+                            },
+                            move |this, (), _, cx| this.remove(&ids, cx),
+                        );
                     })
                     .is_ok()
                 })
@@ -346,10 +388,19 @@ impl DriveView {
                         ui::request(
                             window,
                             cx,
-                            async move {
-                                if copy { client.copy_to(&ids, &target).await } else { client.move_to(&ids, &target).await }
+                            {
+                                let (ids, target) = (ids.clone(), target.clone());
+                                async move {
+                                    if copy { client.copy_to(&ids, &target).await } else { client.move_to(&ids, &target).await }
+                                }
                             },
-                            |this, (), window, cx| this.reload(window, cx),
+                            move |this, (), window, cx| {
+                                if this.table.read(cx).delegate().is_showing(&target) {
+                                    this.reload(window, cx);
+                                } else if !copy {
+                                    this.remove(&ids, cx);
+                                }
+                            },
                         );
                     })
                     .is_ok()

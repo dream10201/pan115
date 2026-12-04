@@ -2,6 +2,7 @@
 //! server-side sorting and the checked rows.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::checkbox::Checkbox;
@@ -22,6 +23,7 @@ const CHECK: usize = 0;
 const NAME: usize = 1;
 const SIZE: usize = 2;
 const MODIFIED: usize = 3;
+const DEBOUNCE: Duration = Duration::from_millis(400);
 
 pub struct FileTable {
     client: Client,
@@ -33,6 +35,8 @@ pub struct FileTable {
     sort: Sort,
     checked: HashSet<String>,
     loading: bool,
+    appending: bool,
+    revision: u64,
     generation: u64,
     _load: Option<Task<()>>,
 }
@@ -54,6 +58,8 @@ impl FileTable {
             sort: Sort::default(),
             checked: HashSet::new(),
             loading: false,
+            appending: false,
+            revision: 0,
             generation: 0,
             _load: None,
         }
@@ -81,6 +87,16 @@ impl FileTable {
 
     pub fn is_loading(&self) -> bool {
         self.loading
+    }
+
+    /// Whether the listing is being replaced, as opposed to extended.
+    fn is_navigating(&self) -> bool {
+        self.loading && !self.appending
+    }
+
+    /// Whether the drive changed since this listing was requested.
+    pub fn is_outdated(&self) -> bool {
+        self.revision != self.client.revision()
     }
 
     pub fn entry(&self, row: usize) -> Option<&Entry> {
@@ -113,11 +129,35 @@ impl FileTable {
         self.checked = if checked { self.entries.iter().map(|entry| entry.id.clone()).collect() } else { HashSet::new() };
     }
 
+    /// Shows the current folder again, from memory if it was listed recently.
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<TableState<Self>>) {
-        self.load(false, window, cx);
+        self.load(false, false, window, cx);
+    }
+
+    /// Fetches the current folder from the server, unless that is already underway.
+    pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<TableState<Self>>) {
+        if !self.is_navigating() {
+            self.load(false, true, window, cx);
+        }
+    }
+
+    /// Applies a change this client already made on the server to the shown rows.
+    pub fn patch(&mut self, ids: &[String], change: impl Fn(&mut Entry)) {
+        self.entries.iter_mut().filter(|entry| ids.contains(&entry.id)).for_each(change);
+    }
+
+    /// Drops rows this client already removed from the shown folder on the server.
+    pub fn remove(&mut self, ids: &[String]) {
+        let before = self.entries.len();
+        self.entries.retain(|entry| !ids.contains(&entry.id));
+        self.total = self.total.saturating_sub((before - self.entries.len()) as u64);
+        self.checked.retain(|id| !ids.contains(id));
     }
 
     pub fn enter(&mut self, folder: Crumb, window: &mut Window, cx: &mut Context<TableState<Self>>) {
+        if self.is_navigating() {
+            return;
+        }
         if self.query.take().is_some() {
             self.trail.truncate(1);
         }
@@ -132,7 +172,7 @@ impl FileTable {
         if folder != "0" {
             self.trail.push(Crumb { id: folder, name: "…".into() });
         }
-        self.reload(window, cx);
+        self.load(false, true, window, cx);
     }
 
     pub fn jump(&mut self, depth: usize, window: &mut Window, cx: &mut Context<TableState<Self>>) {
@@ -159,23 +199,32 @@ impl FileTable {
         self.reload(window, cx);
     }
 
-    fn load(&mut self, append: bool, window: &mut Window, cx: &mut Context<TableState<Self>>) {
+    /// Requests that follow one still in flight wait briefly, so a burst of
+    /// navigation only reaches the server for its final destination.
+    fn load(&mut self, append: bool, fresh: bool, window: &mut Window, cx: &mut Context<TableState<Self>>) {
         if !append {
             self.generation += 1;
             self.checked.clear();
         }
+        let debounce = self.loading;
         self.loading = true;
+        self.appending = append;
+        self.revision = self.client.revision();
         let generation = self.generation;
         let offset = if append { self.entries.len() as u64 } else { 0 };
         let (client, folder, sort, query) = (self.client.clone(), self.folder().id, self.sort, self.query.clone());
-        let request = runtime::spawn(async move {
-            match query {
-                Some(keyword) => client.search(&keyword, offset).await,
-                None => client.list(&folder, offset, PAGE, sort).await,
-            }
-        });
         self._load = Some(cx.spawn_in(window, async move |table, cx| {
-            let result = request.await;
+            if debounce {
+                cx.background_executor().timer(DEBOUNCE).await;
+            }
+            let result = runtime::spawn(async move {
+                match query {
+                    Some(keyword) => client.search(&keyword, offset).await,
+                    None if append => client.list(&folder, offset, PAGE, sort).await,
+                    None => client.list_cached(&folder, PAGE, sort, fresh).await,
+                }
+            })
+            .await;
             table
                 .update_in(cx, |table, window, cx| {
                     let this = table.delegate_mut();
@@ -356,7 +405,7 @@ impl TableDelegate for FileTable {
 
     fn load_more(&mut self, window: &mut Window, cx: &mut Context<TableState<Self>>) {
         if !self.loading {
-            self.load(true, window, cx);
+            self.load(true, false, window, cx);
         }
     }
 }

@@ -1,6 +1,7 @@
 //! Recycle bin: restore or permanently delete removed files.
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -22,6 +23,7 @@ const NAME: usize = 1;
 const LOCATION: usize = 2;
 const SIZE: usize = 3;
 const DELETED: usize = 4;
+const FRESH: Duration = Duration::from_secs(60);
 
 pub struct TrashView {
     client: Client,
@@ -29,13 +31,10 @@ pub struct TrashView {
     _subscription: Subscription,
 }
 
-/// Something in the drive changed: restored files reappear, purged ones free space.
-pub enum TrashEvent {
-    Restored,
-    Purged,
-}
+/// Files were deleted for good, freeing space.
+pub struct Purged;
 
-impl EventEmitter<TrashEvent> for TrashView {}
+impl EventEmitter<Purged> for TrashView {}
 
 pub struct TrashTable {
     client: Client,
@@ -44,6 +43,8 @@ pub struct TrashTable {
     total: u64,
     checked: HashSet<String>,
     loading: bool,
+    /// When the listing was last requested, and the drive revision at that moment.
+    requested: Option<(Instant, u64)>,
     generation: u64,
     _load: Option<Task<()>>,
 }
@@ -63,8 +64,30 @@ impl TrashTable {
             total: 0,
             checked: HashSet::new(),
             loading: false,
+            requested: None,
             generation: 0,
             _load: None,
+        }
+    }
+
+    fn is_stale(&self) -> bool {
+        self.requested
+            .is_none_or(|(at, revision)| at.elapsed() >= FRESH || revision != self.client.revision())
+    }
+
+    /// Drops rows this client already removed on the server; no ids means all of them.
+    fn remove(&mut self, ids: &[String]) {
+        let before = self.items.len();
+        if ids.is_empty() {
+            self.items.clear();
+            self.total = 0;
+        } else {
+            self.items.retain(|item| !ids.contains(&item.id));
+            self.total = self.total.saturating_sub((before - self.items.len()) as u64);
+        }
+        self.checked.retain(|id| !ids.is_empty() && !ids.contains(id));
+        if let Some((_, revision)) = &mut self.requested {
+            *revision = self.client.revision();
         }
     }
 
@@ -85,6 +108,9 @@ impl TrashTable {
             self.checked.clear();
         }
         self.loading = true;
+        if !append {
+            self.requested = Some((Instant::now(), self.client.revision()));
+        }
         let generation = self.generation;
         let offset = if append { self.items.len() as u64 } else { 0 };
         let client = self.client.clone();
@@ -236,8 +262,27 @@ impl TrashView {
         Self { client, table, _subscription: subscription }
     }
 
-    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.table.update(cx, |table, cx| table.delegate_mut().reload(window, cx));
+    fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            if !table.delegate().loading {
+                table.delegate_mut().reload(window, cx);
+            }
+        });
+    }
+
+    /// Called when the page is shown; skips the request if the list is recent and nothing changed.
+    pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.table.read(cx).delegate().is_stale() {
+            self.reload(window, cx);
+        }
+    }
+
+    fn remove(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().remove(ids);
+            table.clear_selection(cx);
+            cx.notify();
+        });
     }
 
     fn selection(&self, cx: &App) -> Vec<String> {
@@ -251,10 +296,15 @@ impl TrashView {
             return;
         }
         let client = self.client.clone();
-        ui::request(window, cx, async move { client.restore(&ids).await }, |this, (), window, cx| {
-            this.reload(window, cx);
-            cx.emit(TrashEvent::Restored);
-        });
+        ui::request(
+            window,
+            cx,
+            {
+                let ids = ids.clone();
+                async move { client.restore(&ids).await }
+            },
+            move |this, (), _, cx| this.remove(&ids, cx),
+        );
     }
 
     /// Permanently deletes the selection, or everything when `all` is set.
@@ -279,10 +329,18 @@ impl TrashView {
                     let ids = ids.clone();
                     view.update(cx, |this, cx| {
                         let client = this.client.clone();
-                        ui::request(window, cx, async move { client.purge(&ids).await }, |this, (), window, cx| {
-                            this.reload(window, cx);
-                            cx.emit(TrashEvent::Purged);
-                        });
+                        ui::request(
+                            window,
+                            cx,
+                            {
+                                let ids = ids.clone();
+                                async move { client.purge(&ids).await }
+                            },
+                            move |this, (), _, cx| {
+                                this.remove(&ids, cx);
+                                cx.emit(Purged);
+                            },
+                        );
                     })
                     .is_ok()
                 })
@@ -311,6 +369,7 @@ impl Render for TrashView {
                     .ghost()
                     .icon(IconName::RefreshCw)
                     .tooltip("刷新")
+                    .loading(delegate.loading)
                     .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
             )
             .child(

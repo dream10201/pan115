@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize;
@@ -13,6 +14,7 @@ use super::oss::{Credentials, Target};
 use super::{Client, Error, Result, decode, params};
 
 const PREID_LEN: u64 = 128 * 1024;
+const TOKEN_MARGIN: i64 = 15 * 60;
 
 /// Upper-case SHA-1 of the whole file and of its first 128 KiB.
 #[derive(Debug, Clone)]
@@ -51,9 +53,15 @@ struct Token {
     key_secret: String,
     #[serde(rename = "SecurityToken")]
     security_token: String,
+    #[serde(rename = "Expiration", default)]
+    expiration: String,
     #[serde(default)]
     transfer_config: TransferConfig,
 }
+
+/// Upload credentials shared by consecutive uploads until shortly before they expire.
+#[derive(Default)]
+pub(super) struct TokenCache(Mutex<Option<(i64, String, Credentials)>>);
 
 #[derive(Debug, Default, Deserialize)]
 struct TransferConfig {
@@ -107,6 +115,12 @@ impl Client {
     }
 
     pub async fn upload_credentials(&self) -> Result<(String, Credentials)> {
+        let cached = &self.session.upload_token.0;
+        if let Some((expires_at, endpoint, credentials)) = &*cached.lock().unwrap()
+            && expires_at - super::now() > TOKEN_MARGIN
+        {
+            return Ok((endpoint.clone(), credentials.clone()));
+        }
         let token: Token =
             decode(&self.get("/upload/get_token", params! { "upload_v2" => 1 }).await?["data"])?;
         let credentials = Credentials {
@@ -115,8 +129,24 @@ impl Client {
             security_token: token.security_token,
             rate: (token.transfer_config.rate > 0).then_some(token.transfer_config.rate),
         };
+        *cached.lock().unwrap() =
+            expiry(&token.expiration).map(|expires_at| (expires_at, token.endpoint.clone(), credentials.clone()));
         Ok((token.endpoint, credentials))
     }
+}
+
+/// Unix time of an `Expiration` value. Zone-less times are read as China Standard Time,
+/// which errs early if they turn out to be UTC.
+fn expiry(value: &str) -> Option<i64> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<i64>() {
+        return Some(seconds);
+    }
+    if let Ok(time) = chrono::DateTime::parse_from_rfc3339(value) {
+        return Some(time.timestamp());
+    }
+    let time = chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S").ok()?;
+    Some(time.and_utc().timestamp() - 8 * 3600)
 }
 
 /// Hashes `path`, adding every processed byte to `progress`. Blocking.
@@ -180,5 +210,13 @@ mod tests {
         assert_eq!(progress.load(Ordering::Relaxed), 11);
         assert_eq!(range_sha1(&path, "0-4").unwrap(), hex(&Sha1::digest(b"hello")));
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn reads_credential_expiry() {
+        assert_eq!(expiry("2026-12-04T08:00:00Z"), Some(1_796_371_200));
+        assert_eq!(expiry("2026-12-04 16:00:00"), Some(1_796_371_200));
+        assert_eq!(expiry("1796371200"), Some(1_796_371_200));
+        assert_eq!(expiry(""), None);
     }
 }

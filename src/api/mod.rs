@@ -5,7 +5,7 @@ mod offline;
 pub mod oss;
 pub mod upload;
 
-pub use files::{PAGE, Sort, SortField};
+pub use files::{MAX_PAGE, PAGE, Sort, SortField};
 pub use model::*;
 pub use offline::Clear;
 
@@ -95,6 +95,8 @@ struct Session {
     tokens: RwLock<Tokens>,
     refreshing: tokio::sync::Mutex<()>,
     persist: Persist,
+    cache: files::Cache,
+    upload_token: upload::TokenCache,
 }
 
 impl std::fmt::Debug for Client {
@@ -111,6 +113,8 @@ impl Client {
                 tokens: RwLock::new(tokens),
                 refreshing: tokio::sync::Mutex::new(()),
                 persist: Box::new(persist),
+                cache: files::Cache::default(),
+                upload_token: upload::TokenCache::default(),
             }),
         }
     }
@@ -179,6 +183,14 @@ impl Client {
 
     async fn post(&self, path: &str, params: Params) -> Result<Value> {
         self.call(Method::POST, path, params).await
+    }
+
+    /// Posts a request that changes the drive's contents, invalidating cached listings
+    /// whether or not it succeeded, since a failed batch may have been applied in part.
+    async fn change(&self, path: &str, params: Params) -> Result<()> {
+        let result = self.post(path, params).await.map(drop);
+        self.touch();
+        result
     }
 }
 

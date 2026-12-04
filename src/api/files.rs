@@ -1,14 +1,20 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use serde_json::Value;
 
 use super::{Client, Entry, Error, Listing, Result, TrashPage, Trashed, User, decode, params};
 
 pub const PAGE: u64 = 200;
-const MAX_PAGE: u64 = 1150;
+pub const MAX_PAGE: u64 = 1150;
+const LISTING_TTL: Duration = Duration::from_secs(120);
+const URL_TTL: Duration = Duration::from_secs(600);
+const URL_BATCH: usize = 50;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SortField {
     Name,
     Size,
@@ -16,7 +22,7 @@ pub enum SortField {
     Modified,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Sort {
     pub field: SortField,
     pub asc: bool,
@@ -32,7 +38,72 @@ impl Sort {
     }
 }
 
+type ListingKey = (String, u64, Sort);
+
+/// Responses kept in memory between requests.
+#[derive(Default)]
+pub(super) struct Cache {
+    revision: AtomicU64,
+    listings: Mutex<HashMap<ListingKey, (Instant, Listing)>>,
+    urls: Mutex<Urls>,
+    resolving: tokio::sync::Mutex<()>,
+}
+
+#[derive(Default)]
+struct Urls {
+    /// Pick codes of queued downloads, in the order they are expected to start.
+    wanted: Vec<String>,
+    resolved: HashMap<String, (Instant, String)>,
+}
+
+fn download_urls(body: &serde_json::Value, pick_codes: &[String]) -> HashMap<String, String> {
+    body["data"]
+        .as_object()
+        .into_iter()
+        .flat_map(|files| files.values())
+        .filter_map(|file| {
+            let code = file["pick_code"].as_str().filter(|code| !code.is_empty());
+            let url = file["url"]["url"].as_str().filter(|url| !url.is_empty());
+            let code = code.or((pick_codes.len() == 1).then(|| pick_codes[0].as_str()))?;
+            Some((code.to_owned(), url?.to_owned()))
+        })
+        .collect()
+}
+
 impl Client {
+    /// Increases whenever this client changes the drive's contents.
+    pub fn revision(&self) -> u64 {
+        self.session.cache.revision.load(Ordering::SeqCst)
+    }
+
+    /// Marks the drive as changed, dropping every cached listing.
+    pub fn touch(&self) {
+        let cache = &self.session.cache;
+        cache.revision.fetch_add(1, Ordering::SeqCst);
+        cache.listings.lock().unwrap().clear();
+    }
+
+    /// The first `limit` entries of `cid`, reused for a short while unless `fresh` is set
+    /// or the drive changed in the meantime.
+    pub async fn list_cached(&self, cid: &str, limit: u64, sort: Sort, fresh: bool) -> Result<Listing> {
+        let cache = &self.session.cache;
+        let key = (cid.to_owned(), limit, sort);
+        if !fresh
+            && let Some((at, listing)) = cache.listings.lock().unwrap().get(&key)
+            && at.elapsed() < LISTING_TTL
+        {
+            return Ok(listing.clone());
+        }
+        let revision = self.revision();
+        let listing = self.list(cid, 0, limit, sort).await?;
+        let mut listings = cache.listings.lock().unwrap();
+        if self.revision() == revision {
+            listings.retain(|_, (at, _)| at.elapsed() < LISTING_TTL);
+            listings.insert(key, (Instant::now(), listing.clone()));
+        }
+        Ok(listing)
+    }
+
     pub async fn user(&self) -> Result<User> {
         decode(&self.get("/user/info", vec![]).await?["data"])
     }
@@ -60,51 +131,69 @@ impl Client {
     }
 
     pub async fn mkdir(&self, parent: &str, name: &str) -> Result<()> {
-        self.post("/folder/add", params! { "pid" => parent, "file_name" => name })
-            .await
-            .map(drop)
+        self.change("/folder/add", params! { "pid" => parent, "file_name" => name }).await
     }
 
     pub async fn rename(&self, id: &str, name: &str) -> Result<()> {
-        self.post("/ufile/update", params! { "file_id" => id, "file_name" => name })
-            .await
-            .map(drop)
+        self.change("/ufile/update", params! { "file_id" => id, "file_name" => name }).await
     }
 
     pub async fn star(&self, id: &str, starred: bool) -> Result<()> {
-        self.post("/ufile/update", params! { "file_id" => id, "star" => u8::from(starred) })
-            .await
-            .map(drop)
+        self.change("/ufile/update", params! { "file_id" => id, "star" => u8::from(starred) }).await
     }
 
     pub async fn move_to(&self, ids: &[String], target: &str) -> Result<()> {
-        self.post("/ufile/move", params! { "file_ids" => ids.join(","), "to_cid" => target })
-            .await
-            .map(drop)
+        self.change("/ufile/move", params! { "file_ids" => ids.join(","), "to_cid" => target }).await
     }
 
     pub async fn copy_to(&self, ids: &[String], target: &str) -> Result<()> {
-        self.post("/ufile/copy", params! { "file_id" => ids.join(","), "pid" => target })
-            .await
-            .map(drop)
+        self.change("/ufile/copy", params! { "file_id" => ids.join(","), "pid" => target }).await
     }
 
     pub async fn delete(&self, ids: &[String], parent: &str) -> Result<()> {
-        self.post("/ufile/delete", params! { "file_ids" => ids.join(","), "parent_id" => parent })
-            .await
-            .map(drop)
+        self.change("/ufile/delete", params! { "file_ids" => ids.join(","), "parent_id" => parent }).await
     }
 
+    /// Announces downloads about to be queued so their addresses can be fetched together.
+    pub fn expect_downloads(&self, pick_codes: impl IntoIterator<Item = String>) {
+        self.session.cache.urls.lock().unwrap().wanted.extend(pick_codes);
+    }
+
+    /// Resolves `pick_code`, fetching it along with the next expected downloads.
     pub async fn download_url(&self, pick_code: &str) -> Result<String> {
-        let body = self.post("/ufile/downurl", params! { "pick_code" => pick_code }).await?;
-        body["data"]
-            .as_object()
-            .into_iter()
-            .flat_map(|files| files.values())
-            .find_map(|file| file["url"]["url"].as_str())
-            .filter(|url| !url.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| Error::Local("无法获取下载地址".into()))
+        let cache = &self.session.cache;
+        let _resolving = cache.resolving.lock().await;
+        let batch = {
+            let mut urls = cache.urls.lock().unwrap();
+            urls.wanted.retain(|code| code != pick_code);
+            urls.resolved.retain(|_, (at, _)| at.elapsed() < URL_TTL);
+            if let Some((_, url)) = urls.resolved.remove(pick_code) {
+                return Ok(url);
+            }
+            let take = urls.wanted.len().min(URL_BATCH - 1);
+            std::iter::once(pick_code.to_owned()).chain(urls.wanted.drain(..take)).collect::<Vec<_>>()
+        };
+        let resolved = match self.download_urls(&batch).await {
+            Err(_) if batch.len() > 1 => self.download_urls(&batch[..1]).await?,
+            result => result?,
+        };
+        let now = Instant::now();
+        let mut urls = cache.urls.lock().unwrap();
+        let mut found = None;
+        for (code, url) in resolved {
+            if code == pick_code {
+                found = Some(url);
+            } else {
+                urls.resolved.insert(code, (now, url));
+            }
+        }
+        found.ok_or_else(|| Error::Local("无法获取下载地址".into()))
+    }
+
+    /// Download addresses keyed by pick code.
+    async fn download_urls(&self, pick_codes: &[String]) -> Result<HashMap<String, String>> {
+        let body = self.post("/ufile/downurl", params! { "pick_code" => pick_codes.join(",") }).await?;
+        Ok(download_urls(&body, pick_codes))
     }
 
     /// Lists every file below `folder`, paired with its path relative to `folder`'s parent.
@@ -151,12 +240,38 @@ impl Client {
     }
 
     pub async fn restore(&self, ids: &[String]) -> Result<()> {
-        self.post("/rb/revert", params! { "tid" => ids.join(",") }).await.map(drop)
+        self.change("/rb/revert", params! { "tid" => ids.join(",") }).await
     }
 
     /// Permanently deletes `ids`, or empties the whole recycle bin when `ids` is empty.
     pub async fn purge(&self, ids: &[String]) -> Result<()> {
         let params = if ids.is_empty() { vec![] } else { params! { "tid" => ids.join(",") } };
-        self.post("/rb/del", params).await.map(drop::<Value>)
+        self.change("/rb/del", params).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn maps_download_urls_by_pick_code() {
+        let body = json!({ "data": {
+            "1": { "pick_code": "a", "url": { "url": "https://a" } },
+            "2": { "pick_code": "b", "url": { "url": "" } },
+            "3": { "pick_code": "c", "url": { "url": "https://c" } },
+        }});
+        let codes = ["a", "b", "c"].map(String::from);
+        let urls = super::download_urls(&body, &codes);
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls["a"], "https://a");
+        assert_eq!(urls["c"], "https://c");
+    }
+
+    #[test]
+    fn single_download_url_needs_no_pick_code() {
+        let body = json!({ "data": { "1": { "url": { "url": "https://a" } } } });
+        let urls = super::download_urls(&body, &["a".to_owned()]);
+        assert_eq!(urls["a"], "https://a");
     }
 }

@@ -29,6 +29,7 @@ pub struct Transfers {
     next_id: TransferId,
     slots: Arc<Semaphore>,
     download_dir: PathBuf,
+    uploaded_to: Vec<String>,
     ticking: bool,
     _ticker: Option<Task<()>>,
 }
@@ -54,10 +55,8 @@ pub enum Status {
 }
 
 pub enum TransfersEvent {
-    /// An upload into `folder` finished.
-    Uploaded { folder: String },
-    /// The last running upload finished; account usage may have changed.
-    UploadsSettled,
+    /// The last running upload finished; `folders` received files since the previous one.
+    UploadsSettled { folders: Vec<String> },
     Failed(Error),
 }
 
@@ -133,6 +132,7 @@ impl Transfers {
             next_id: 0,
             slots: Arc::new(Semaphore::new(CONCURRENCY)),
             download_dir,
+            uploaded_to: Vec::new(),
             ticking: false,
             _ticker: None,
         }
@@ -161,6 +161,7 @@ impl Transfers {
     pub fn download(&mut self, entries: Vec<Entry>, cx: &mut Context<Self>) {
         let dir = self.download_dir.clone();
         let (folders, files): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| entry.is_dir);
+        self.client.expect_downloads(files.iter().map(|entry| entry.pick_code.clone()));
         self.enqueue(
             files
                 .into_iter()
@@ -175,13 +176,16 @@ impl Transfers {
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
                 let result = walk.await;
                 this.update(cx, |this, cx| match result {
-                    Ok(files) => this.enqueue(
-                        files
-                            .into_iter()
-                            .map(|(path, entry)| Job::Download { dest: dir.join(path), entry })
-                            .collect(),
-                        cx,
-                    ),
+                    Ok(files) => {
+                        this.client.expect_downloads(files.iter().map(|(_, entry)| entry.pick_code.clone()));
+                        this.enqueue(
+                            files
+                                .into_iter()
+                                .map(|(path, entry)| Job::Download { dest: dir.join(path), entry })
+                                .collect(),
+                            cx,
+                        );
+                    }
                     Err(error) => cx.emit(TransfersEvent::Failed(error)),
                 })
                 .ok();
@@ -258,11 +262,14 @@ impl Transfers {
         };
         let was_upload = transfer.job.is_upload();
         if let (Status::Done(_), Job::Upload { folder, .. }) = (&transfer.status, &transfer.job) {
-            let folder = folder.clone();
-            cx.emit(TransfersEvent::Uploaded { folder });
+            if !self.uploaded_to.contains(folder) {
+                self.uploaded_to.push(folder.clone());
+            }
+            self.client.touch();
         }
         if was_upload && !self.items.iter().any(|item| item.job.is_upload() && item.status.is_active()) {
-            cx.emit(TransfersEvent::UploadsSettled);
+            let folders = std::mem::take(&mut self.uploaded_to);
+            cx.emit(TransfersEvent::UploadsSettled { folders });
         }
         cx.notify();
     }

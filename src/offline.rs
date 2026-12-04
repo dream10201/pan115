@@ -1,6 +1,6 @@
 //! Cloud download (offline) tasks: add links, watch progress, clean up.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -21,6 +21,7 @@ use crate::api::{Clear, Client, Crumb, OfflinePage, OfflineTask, Quota};
 use crate::{runtime, ui};
 
 const POLL: Duration = Duration::from_secs(5);
+const FRESH: Duration = Duration::from_secs(30);
 const RUNNING: [i64; 2] = [0, 1];
 
 pub struct OfflineView {
@@ -30,6 +31,7 @@ pub struct OfflineView {
     quota: Option<Quota>,
     current: u64,
     loading: bool,
+    loaded_at: Option<Instant>,
     visible: bool,
     _load: Option<Task<()>>,
     _poll: Option<Task<()>>,
@@ -49,6 +51,7 @@ impl OfflineView {
             quota: None,
             current: 1,
             loading: false,
+            loaded_at: None,
             visible: false,
             _load: None,
             _poll: None,
@@ -59,19 +62,37 @@ impl OfflineView {
     pub fn set_visible(&mut self, visible: bool, destination: Crumb, window: &mut Window, cx: &mut Context<Self>) {
         self.visible = visible;
         self.destination = destination;
-        if visible {
+        if !visible {
+            self._poll = None;
+            return;
+        }
+        let max_age = if self.has_running() { POLL } else { FRESH };
+        if self.loaded_at.is_none_or(|at| at.elapsed() >= max_age) {
             self.reload(window, cx);
         } else {
-            self._poll = None;
+            self.schedule_poll(window, cx);
         }
     }
 
+    fn has_running(&self) -> bool {
+        self.page.tasks.iter().any(|task| RUNNING.contains(&task.status))
+    }
+
     fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load(true, window, cx);
+    }
+
+    /// Fetches the task list, and the quota too when it may have changed.
+    fn load(&mut self, with_quota: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.loading = true;
         let (client, page) = (self.client.clone(), self.current);
         let request = runtime::spawn(async move {
-            let (tasks, quota) = tokio::join!(client.offline_tasks(page), client.offline_quota());
-            Ok((tasks?, quota?))
+            if with_quota {
+                let (tasks, quota) = tokio::join!(client.offline_tasks(page), client.offline_quota());
+                Ok((tasks?, Some(quota?)))
+            } else {
+                Ok((client.offline_tasks(page).await?, None))
+            }
         });
         self._load = Some(cx.spawn_in(window, async move |this, cx| {
             let result = request.await;
@@ -79,8 +100,18 @@ impl OfflineView {
                 this.loading = false;
                 match result {
                     Ok((page, quota)) => {
+                        let finished = this.page.tasks.iter().any(|before| {
+                            RUNNING.contains(&before.status)
+                                && page.tasks.iter().any(|after| {
+                                    after.info_hash == before.info_hash && !RUNNING.contains(&after.status)
+                                })
+                        });
+                        if finished {
+                            this.client.touch();
+                        }
                         this.page = page;
-                        this.quota = Some(quota);
+                        this.quota = quota.or(this.quota.take());
+                        this.loaded_at = Some(Instant::now());
                     }
                     Err(error) => ui::report(&error, window, cx),
                 }
@@ -94,18 +125,17 @@ impl OfflineView {
 
     /// Refreshes again shortly while tasks are still downloading.
     fn schedule_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let running = self.page.tasks.iter().any(|task| RUNNING.contains(&task.status));
-        self._poll = (self.visible && running).then(|| {
+        self._poll = (self.visible && self.has_running()).then(|| {
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(POLL).await;
-                this.update_in(cx, |this, window, cx| this.reload(window, cx)).ok();
+                this.update_in(cx, |this, window, cx| this.load(false, window, cx)).ok();
             })
         });
     }
 
     fn go_to_page(&mut self, page: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.current = page.clamp(1, self.page.page_count.max(1));
-        self.reload(window, cx);
+        self.load(false, window, cx);
     }
 
     fn add_links(&mut self, window: &mut Window, cx: &mut Context<Self>) {

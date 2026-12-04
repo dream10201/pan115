@@ -17,7 +17,7 @@ use crate::config::Config;
 use crate::drive::DriveView;
 use crate::offline::{Browse, OfflineView};
 use crate::transfers::{Transfers, TransfersEvent, TransfersView};
-use crate::trash::{TrashEvent, TrashView};
+use crate::trash::{Purged, TrashView};
 use crate::ui;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,19 +51,16 @@ impl Workspace {
         let subscriptions = vec![
             cx.observe(&transfers, |_, _, cx| cx.notify()),
             cx.subscribe_in(&transfers, window, |this, _, event, window, cx| match event {
-                TransfersEvent::UploadsSettled => this.load_user(window, cx),
+                TransfersEvent::UploadsSettled { folders } if !folders.is_empty() => this.load_user(window, cx),
+                TransfersEvent::UploadsSettled { .. } => {}
                 TransfersEvent::Failed(error) => ui::report(error, window, cx),
-                TransfersEvent::Uploaded { .. } => {}
             }),
             cx.subscribe_in(&offline, window, |this, _, Browse(folder), window, cx| {
-                this.navigate(Page::Drive, window, cx);
                 let folder = folder.clone();
                 this.drive.update(cx, |drive, cx| drive.browse(folder, window, cx));
+                this.navigate(Page::Drive, window, cx);
             }),
-            cx.subscribe_in(&trash, window, |this, _, event, window, cx| match event {
-                TrashEvent::Restored => this.drive.update(cx, |drive, cx| drive.reload(window, cx)),
-                TrashEvent::Purged => this.load_user(window, cx),
-            }),
+            cx.subscribe_in(&trash, window, |this, _, Purged, window, cx| this.load_user(window, cx)),
         ];
 
         let mut workspace = Self {
@@ -97,10 +94,11 @@ impl Workspace {
         let destination = self.drive.read(cx).folder(cx);
         self.offline.update(cx, |offline, cx| offline.set_visible(page == Page::Offline, destination, window, cx));
         if page == Page::Trash {
-            self.trash.update(cx, |trash, cx| trash.reload(window, cx));
+            self.trash.update(cx, |trash, cx| trash.show(window, cx));
         }
         self.page = page;
         if page == Page::Drive {
+            self.drive.update(cx, |drive, cx| drive.show(window, cx));
             self.drive.focus_handle(cx).focus(window, cx);
         }
         cx.notify();

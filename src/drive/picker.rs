@@ -10,10 +10,8 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Task, Window, div,
 };
 
-use crate::api::{Client, Crumb, Entry, Sort, SortField};
+use crate::api::{Client, Crumb, Entry, MAX_PAGE, Sort, SortField};
 use crate::{runtime, ui};
-
-const LIMIT: u64 = 1150;
 
 pub struct FolderPicker {
     client: Client,
@@ -60,7 +58,7 @@ impl FolderPicker {
         self.folders.clear();
         let (client, folder) = (self.client.clone(), self.target().id);
         let sort = Sort { field: SortField::Name, asc: true };
-        let request = runtime::spawn(async move { client.list(&folder, 0, LIMIT, sort).await });
+        let request = runtime::spawn(async move { client.list_cached(&folder, MAX_PAGE, sort, false).await });
         self._load = Some(cx.spawn_in(window, async move |this, cx| {
             let result = request.await;
             this.update_in(cx, |this, window, cx| {
