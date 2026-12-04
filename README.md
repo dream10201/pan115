@@ -21,7 +21,7 @@ cargo run --release
 
 Linux 构建需要 `libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev`，运行需要可用的 Vulkan 驱动。
 
-推送 `v*` 标签会自动构建各平台可执行文件并发布到 Releases。
+推送 `v*` 标签会自动构建各平台安装包（macOS 为包含 `Pan115.app` 的 `.dmg`）并发布到 Releases。
 
 ## 快捷键
 
