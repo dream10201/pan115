@@ -1,6 +1,6 @@
 [package]
 name = "pan115"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
 description = "115 cloud drive desktop client"
 
