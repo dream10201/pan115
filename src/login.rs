@@ -12,16 +12,19 @@ use gpui_kit::{
     SharedString, Styled as _, Subscription, Task, WeakEntity, Window, div,
 };
 
-use crate::api::Tokens;
+use crate::api::{Error, Tokens};
 use crate::api::auth::{self, DeviceLogin, QrStatus};
 use crate::config::Config;
 use crate::runtime;
 use crate::ui::{QrCode, QrModules};
 
 const POLL_RETRIES: u32 = 3;
+const DEFAULT_APP_ID: &str = "100195195";
 
 pub struct LoginView {
     app_id: Entity<InputState>,
+    /// The AppID input is only offered once the current AppID has been rejected.
+    editable: bool,
     stage: Stage,
     qr: Option<Rc<QrModules>>,
     _flow: Option<Task<()>>,
@@ -46,8 +49,7 @@ impl LoginView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let saved = Some(Config::load().app_id)
             .filter(|id| !id.is_empty())
-            .or_else(|| option_env!("PAN115_APP_ID").map(str::to_owned))
-            .unwrap_or_default();
+            .unwrap_or_else(|| DEFAULT_APP_ID.to_owned());
         let app_id = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("开放平台应用的 AppID")
@@ -60,14 +62,13 @@ impl LoginView {
         });
         let mut view = Self {
             app_id,
+            editable: false,
             stage: Stage::Idle,
             qr: None,
             _flow: None,
             _subscriptions: vec![subscription],
         };
-        if !saved.is_empty() {
-            view.start(window, cx);
-        }
+        view.start(window, cx);
         view
     }
 
@@ -76,8 +77,10 @@ impl LoginView {
         if app_id.is_empty() {
             return;
         }
-        let saved = app_id.clone();
-        let _ = Config::update(|config| config.app_id = saved);
+        if self.editable {
+            let saved = app_id.clone();
+            let _ = Config::update(|config| config.app_id = saved);
+        }
         self.qr = None;
         self.stage = Stage::Requesting;
         self._flow = Some(cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -100,9 +103,14 @@ impl LoginView {
         this: &WeakEntity<Self>,
         cx: &mut AsyncApp,
     ) -> crate::api::Result<Option<Tokens>> {
-        let login: DeviceLogin = runtime::spawn(auth::begin(app_id)).await?;
+        let login: DeviceLogin = runtime::spawn(auth::begin(app_id)).await.inspect_err(|error| {
+            if matches!(error, Error::Api { .. }) {
+                let _ = this.update(cx, |this, _| this.editable = true);
+            }
+        })?;
         let modules = QrModules::encode(login.qrcode());
         let _ = this.update(cx, |this, cx| {
+            this.editable = false;
             this.qr = modules;
             this.show(Stage::Waiting, cx);
         });
@@ -180,6 +188,22 @@ impl Render for LoginView {
             .text_color(cx.theme().primary_foreground)
             .child(Icon::new(IconName::Cloud).large());
 
+        let mut controls = v_flex().w_full().gap_2();
+        if self.editable {
+            controls = controls
+                .child(div().text_sm().text_color(cx.theme().muted_foreground).child("AppID"))
+                .child(Input::new(&self.app_id));
+        }
+        let controls = controls.child(
+            Button::new("sign-in")
+                .primary()
+                .w_full()
+                .label(label)
+                .loading(busy)
+                .disabled(busy || missing)
+                .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
+        );
+
         let card = v_flex()
             .w_96()
             .p_8()
@@ -200,22 +224,7 @@ impl Render for LoginView {
             )
             .child(self.render_code(cx))
             .child(div().text_sm().text_color(status_color).child(status))
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(div().text_sm().text_color(cx.theme().muted_foreground).child("AppID"))
-                    .child(Input::new(&self.app_id))
-                    .child(
-                        Button::new("sign-in")
-                            .primary()
-                            .w_full()
-                            .label(label)
-                            .loading(busy)
-                            .disabled(busy || missing)
-                            .on_click(cx.listener(|this, _, window, cx| this.start(window, cx))),
-                    ),
-            );
+            .child(controls);
 
         h_flex()
             .size_full()

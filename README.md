@@ -13,9 +13,7 @@
 
 ## 使用
 
-需要先在 [115 开放平台](https://open.115.com/) 创建应用并获得 AppID，首次启动时在登录页填写。
-
-构建时设置环境变量 `PAN115_APP_ID` 可预置 AppID；在 GitHub Actions 中对应仓库 Secret `PAN115_APP_ID`。
+默认使用 AppID `100195195` 登录；仅当该 AppID 失效或不存在时，登录页才会显示 AppID 输入框，可填写在 [115 开放平台](https://open.115.com/) 创建的应用 AppID。
 
 ```sh
 cargo run --release
