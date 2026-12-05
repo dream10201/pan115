@@ -1,6 +1,7 @@
 //! Upload and download queue shared by the whole workspace.
 
 mod job;
+mod tree;
 mod view;
 
 use std::path::{Path, PathBuf};
@@ -14,11 +15,12 @@ use tokio::sync::Semaphore;
 
 use crate::api::{Client, Entry, Error};
 use crate::config::{Config, Encryption};
-use crate::crypt::{self, Keyring, pack};
+use crate::crypt::{self, Keyring};
 use crate::runtime;
 
 pub use job::{Job, Outcome, Phase};
 use job::{Content, Meter};
+use tree::Tree;
 pub use view::TransfersView;
 
 const CONCURRENCY: usize = 3;
@@ -62,7 +64,7 @@ pub enum Status {
 pub enum TransfersEvent {
     /// The last running upload finished; `folders` received files since the previous one.
     UploadsSettled { folders: Vec<String> },
-    /// Links and special files left out of an archive.
+    /// Links, special files and unreadable items left out of an upload.
     Skipped(usize),
     Failed(Error),
 }
@@ -217,59 +219,60 @@ impl Transfers {
         }
     }
 
-    /// Queues uploads into `folder`, returning how many items were skipped. Plain and
-    /// one-by-one encrypted uploads take regular files only; encrypted archives take
-    /// files and folders and are laid out in the background.
-    pub fn upload(&mut self, paths: Vec<PathBuf>, folder: &str, encrypt: bool, cx: &mut Context<Self>) -> usize {
-        if encrypt && self.encryption.pack {
-            self.upload_pack(paths, folder.to_owned(), cx);
-            return 0;
-        }
-        let mut skipped = 0;
-        let jobs = paths
-            .into_iter()
-            .filter_map(|path| match std::fs::metadata(&path) {
-                Ok(meta) if meta.is_file() => Some(Job::Upload {
-                    name: job::file_name(&path),
-                    size: if encrypt { crypt::sealed_len(meta.len()) } else { meta.len() },
-                    content: if encrypt { Content::Sealed(path) } else { Content::Plain(path) },
-                    folder: folder.to_owned(),
-                }),
-                _ => {
-                    skipped += 1;
-                    None
-                }
-            })
-            .collect();
-        self.enqueue(jobs, cx);
-        skipped
-    }
-
-    fn upload_pack(&mut self, paths: Vec<PathBuf>, folder: String, cx: &mut Context<Self>) {
-        let Some(name) = pack_name(&paths) else {
-            return;
-        };
-        let scan = runtime::spawn(async move {
-            tokio::task::spawn_blocking(move || pack::Layout::scan(&paths))
+    /// Uploads files and folders into `folder`, recreating the folders on the drive
+    /// before queueing their files.
+    pub fn upload(&mut self, paths: Vec<PathBuf>, folder: &str, encrypt: bool, cx: &mut Context<Self>) {
+        let (client, root) = (self.client.clone(), folder.to_owned());
+        let prepared = runtime::spawn(async move {
+            let tree = tokio::task::spawn_blocking(move || Tree::scan(paths))
                 .await
-                .map_err(|error| Error::Local(error.to_string()))?
-                .map_err(Error::from)
+                .map_err(|error| Error::Local(error.to_string()))?;
+            let ids = tree.mirror(&client, &root).await?;
+            Ok((tree, ids, root))
         });
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let result = scan.await;
+            let result = prepared.await;
             this.update(cx, |this, cx| match result {
-                Ok((layout, skipped)) => {
-                    if skipped > 0 {
-                        cx.emit(TransfersEvent::Skipped(skipped));
+                Ok((tree, ids, root)) => {
+                    if tree.skipped > 0 {
+                        cx.emit(TransfersEvent::Skipped(tree.skipped));
                     }
-                    let size = crypt::sealed_len(layout.len());
-                    this.enqueue(vec![Job::Upload { name, content: Content::Pack(Arc::new(layout)), folder, size }], cx);
+                    if !tree.dirs.is_empty() {
+                        this.mark_uploaded(&root);
+                    }
+                    let jobs = tree
+                        .files
+                        .into_iter()
+                        .map(|file| Job::Upload {
+                            name: job::file_name(&file.path),
+                            size: if encrypt { crypt::sealed_len(file.size) } else { file.size },
+                            content: if encrypt { Content::Sealed(file.path) } else { Content::Plain(file.path) },
+                            folder: file.dir.map_or_else(|| root.clone(), |index| ids[index].clone()),
+                        })
+                        .collect();
+                    this.enqueue(jobs, cx);
+                    this.settle_uploads(cx);
                 }
                 Err(error) => cx.emit(TransfersEvent::Failed(error)),
             })
             .ok();
         })
         .detach();
+    }
+
+    fn mark_uploaded(&mut self, folder: &str) {
+        if !self.uploaded_to.iter().any(|known| known == folder) {
+            self.uploaded_to.push(folder.to_owned());
+        }
+    }
+
+    /// Reports the folders that received uploads once none are left running.
+    fn settle_uploads(&mut self, cx: &mut Context<Self>) {
+        let running = self.items.iter().any(|item| item.job.is_upload() && item.status.is_active());
+        if !self.uploaded_to.is_empty() && !running {
+            let folders = std::mem::take(&mut self.uploaded_to);
+            cx.emit(TransfersEvent::UploadsSettled { folders });
+        }
     }
 
     fn enqueue(&mut self, jobs: Vec<Job>, cx: &mut Context<Self>) {
@@ -325,14 +328,12 @@ impl Transfers {
         };
         let was_upload = transfer.job.is_upload();
         if let (Status::Done(_), Job::Upload { folder, .. }) = (&transfer.status, &transfer.job) {
-            if !self.uploaded_to.contains(folder) {
-                self.uploaded_to.push(folder.clone());
-            }
+            let folder = folder.clone();
+            self.mark_uploaded(&folder);
             self.client.touch();
         }
-        if was_upload && !self.items.iter().any(|item| item.job.is_upload() && item.status.is_active()) {
-            let folders = std::mem::take(&mut self.uploaded_to);
-            cx.emit(TransfersEvent::UploadsSettled { folders });
+        if was_upload {
+            self.settle_uploads(cx);
         }
         cx.notify();
     }
@@ -409,13 +410,4 @@ fn keyring(encryption: &Encryption) -> Keyring {
 /// A fresh Argon2 salt in its stored form.
 pub fn new_salt() -> String {
     BASE64.encode(rand::random::<[u8; 16]>())
-}
-
-/// Name of the archive holding `paths`.
-fn pack_name(paths: &[PathBuf]) -> Option<String> {
-    match paths {
-        [] => None,
-        [only] => Some(format!("{}.tar", job::file_name(only))),
-        [first, ..] => Some(format!("{} 等 {} 项.tar", job::file_name(first), paths.len())),
-    }
 }

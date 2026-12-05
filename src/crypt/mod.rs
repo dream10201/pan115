@@ -10,8 +10,6 @@
 //! Argon2id m_cost KiB (4, LE) ‖ t_cost (1) ‖ p_cost (1) ‖ reserved (2) ‖
 //! Argon2 salt (16) ‖ file salt (32) ‖ key commitment (32).
 
-pub mod pack;
-
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Mutex, PoisonError};
@@ -25,6 +23,8 @@ use sha2::Sha256;
 pub const HEADER_LEN: usize = 100;
 const MAGIC: [u8; 8] = *b"\x89P115E\r\n";
 const VERSION: u8 = 1;
+/// The only header mode: one sealed file.
+const MODE_FILE: u8 = 0;
 const AES_256_GCM_SIV: u8 = 1;
 const CHUNK_LOG2: u8 = 16;
 const CHUNK_LOG2_RANGE: std::ops::RangeInclusive<u8> = 12..=24;
@@ -58,14 +58,6 @@ impl From<Error> for crate::api::Error {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    /// A single file.
-    File,
-    /// A tar archive of files and folders.
-    Pack,
-}
-
 /// Whether `head`, the first bytes of a file, starts like a sealed stream.
 pub fn is_sealed(head: &[u8]) -> bool {
     head.starts_with(&MAGIC)
@@ -86,7 +78,6 @@ struct Kdf {
 }
 
 struct Header {
-    mode: Mode,
     chunk_log2: u8,
     kdf: Kdf,
     file_salt: [u8; 32],
@@ -98,10 +89,7 @@ impl Header {
         let mut bytes = [0; HEADER_LEN];
         bytes[..8].copy_from_slice(&MAGIC);
         bytes[8] = VERSION;
-        bytes[9] = match self.mode {
-            Mode::File => 0,
-            Mode::Pack => 1,
-        };
+        bytes[9] = MODE_FILE;
         bytes[10] = AES_256_GCM_SIV;
         bytes[11] = self.chunk_log2;
         bytes[12..16].copy_from_slice(&self.kdf.m_cost.to_le_bytes());
@@ -116,14 +104,10 @@ impl Header {
     /// Parses and bounds-checks a header read from an untrusted file.
     fn parse(bytes: &[u8]) -> Result<Self, Error> {
         let bytes: &[u8; HEADER_LEN] = bytes.get(..HEADER_LEN).and_then(|b| b.try_into().ok()).ok_or(Error::Unsupported)?;
-        if !is_sealed(bytes) || bytes[8] != VERSION || bytes[10] != AES_256_GCM_SIV || bytes[18..20] != [0, 0] {
+        let fixed = bytes[8] == VERSION && bytes[9] == MODE_FILE && bytes[10] == AES_256_GCM_SIV && bytes[18..20] == [0, 0];
+        if !is_sealed(bytes) || !fixed {
             return Err(Error::Unsupported);
         }
-        let mode = match bytes[9] {
-            0 => Mode::File,
-            1 => Mode::Pack,
-            _ => return Err(Error::Unsupported),
-        };
         let chunk_log2 = bytes[11];
         let kdf = Kdf {
             m_cost: u32::from_le_bytes(bytes[12..16].try_into().expect("4 bytes")),
@@ -138,7 +122,6 @@ impl Header {
             return Err(Error::Unsupported);
         }
         Ok(Self {
-            mode,
             chunk_log2,
             kdf,
             file_salt: bytes[36..68].try_into().expect("32 bytes"),
@@ -174,7 +157,7 @@ impl Keyring {
     }
 
     /// A fresh per-file key under the current password. Blocking: may run Argon2.
-    pub fn seal(&self, mode: Mode) -> Result<Cipher, Error> {
+    pub fn seal(&self) -> Result<Cipher, Error> {
         if !self.can_seal {
             return Err(Error::NoPassword);
         }
@@ -183,7 +166,7 @@ impl Keyring {
         let master = self.master(0, &kdf)?;
         let file_salt: [u8; 32] = rand::random();
         let (key, commitment) = file_keys(&master, &file_salt);
-        let header = Header { mode, chunk_log2: CHUNK_LOG2, kdf, file_salt, commitment };
+        let header = Header { chunk_log2: CHUNK_LOG2, kdf, file_salt, commitment };
         Ok(Cipher::new(&key, &header))
     }
 
@@ -235,7 +218,6 @@ fn file_keys(master: &[u8; 32], file_salt: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
 pub struct Cipher {
     aead: Aes256GcmSiv,
     header: [u8; HEADER_LEN],
-    mode: Mode,
     chunk: u64,
 }
 
@@ -244,13 +226,8 @@ impl Cipher {
         Self {
             aead: Aes256GcmSiv::new_from_slice(key).expect("32-byte key"),
             header: header.encode(),
-            mode: header.mode,
             chunk: 1 << header.chunk_log2,
         }
-    }
-
-    pub fn mode(&self) -> Mode {
-        self.mode
     }
 
     /// Plaintext bytes per chunk.
@@ -441,7 +418,7 @@ mod tests {
     #[test]
     fn round_trips_every_chunk_boundary() {
         let keys = keyring("correct horse battery");
-        let cipher = keys.seal(Mode::File).unwrap();
+        let cipher = keys.seal().unwrap();
         let chunk = cipher.chunk() as usize;
         for size in [0, 1, chunk - 1, chunk, chunk + 1, 3 * chunk, 3 * chunk + 17] {
             let plain: Vec<u8> = (0..size).map(|i| (i * 31 % 251) as u8).collect();
@@ -457,7 +434,7 @@ mod tests {
 
     #[test]
     fn random_access_matches_sequential_output() {
-        let cipher = keyring("correct horse battery").seal(Mode::File).unwrap();
+        let cipher = keyring("correct horse battery").seal().unwrap();
         let plain = vec![42u8; 200_000];
         let sealed = seal(&cipher, &plain);
         let mut reader = Sealed::new(cipher, Cursor::new(&plain), plain.len() as u64);
@@ -471,7 +448,7 @@ mod tests {
 
     #[test]
     fn rejects_wrong_password_and_damage() {
-        let cipher = keyring("correct horse battery").seal(Mode::File).unwrap();
+        let cipher = keyring("correct horse battery").seal().unwrap();
         let plain = vec![1u8; 150_000];
         let sealed = seal(&cipher, &plain);
 
@@ -492,14 +469,12 @@ mod tests {
 
         let mut relabeled = sealed.clone();
         relabeled[9] = 1;
-        let opened = keyring("correct horse battery").open(&relabeled).unwrap();
-        assert_eq!(opened.mode(), Mode::Pack);
-        assert_eq!(open(opened, &relabeled, 4096).err(), Some(Error::Tampered));
+        assert_eq!(keyring("correct horse battery").open(&relabeled).err(), Some(Error::Unsupported));
     }
 
     #[test]
     fn rejects_hostile_headers() {
-        let cipher = keyring("correct horse battery").seal(Mode::File).unwrap();
+        let cipher = keyring("correct horse battery").seal().unwrap();
         let header = cipher.header;
         let mut huge_memory = header;
         huge_memory[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -514,7 +489,7 @@ mod tests {
     #[test]
     fn resumes_from_a_chunk() {
         let keys = keyring("correct horse battery");
-        let cipher = keys.seal(Mode::File).unwrap();
+        let cipher = keys.seal().unwrap();
         let plain: Vec<u8> = (0..300_000u32).map(|i| i as u8).collect();
         let sealed = seal(&cipher, &plain);
         let mut decryptor = Decryptor::new(keys.open(&sealed).unwrap(), 2);

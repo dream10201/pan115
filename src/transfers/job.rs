@@ -2,7 +2,7 @@
 //! progress through a shared [`Meter`].
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -13,11 +13,11 @@ use futures::{Stream, StreamExt};
 use reqwest::StatusCode;
 use reqwest::header::RANGE;
 use tokio::io::{AsyncWriteExt, BufWriter};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::Semaphore;
 
 use crate::api::upload::{self, Open, ReadSeek};
 use crate::api::{self, Client, Entry, Error, Result, oss};
-use crate::crypt::{self, Cipher, Decryptor, HEADER_LEN, Keyring, Mode, Sealed, pack};
+use crate::crypt::{self, Cipher, Decryptor, HEADER_LEN, Keyring, Sealed};
 
 #[derive(Debug, Clone)]
 pub enum Job {
@@ -31,7 +31,6 @@ pub enum Job {
 pub enum Content {
     Plain(PathBuf),
     Sealed(PathBuf),
-    Pack(Arc<pack::Layout>),
 }
 
 #[derive(Debug, Clone)]
@@ -97,7 +96,7 @@ impl Job {
     }
 
     pub fn is_encrypted(&self) -> bool {
-        matches!(self, Self::Upload { content: Content::Sealed(_) | Content::Pack(_), .. })
+        matches!(self, Self::Upload { content: Content::Sealed(_), .. })
     }
 
     /// Waits for a free slot, then performs the transfer. Downloads are opened with
@@ -179,7 +178,6 @@ async fn download_sealed(url: &str, size: u64, dest: &Path, keyring: Arc<Keyring
     if existing > 0 {
         let head = fetch_head(url).await?;
         if let Ok(cipher) = open(&keyring, head).await?
-            && cipher.mode() == Mode::File
             && let Some(total) = cipher.plain_len(size)
         {
             if existing == total {
@@ -214,9 +212,6 @@ async fn download_sealed(url: &str, size: u64, dest: &Path, keyring: Arc<Keyring
             let (head, leftover) = read_head(&mut body, bytes).await?;
             let opened = if crypt::is_sealed(&head) { Some(open(&keyring, head.clone()).await?) } else { None };
             match opened {
-                Some(Ok(cipher)) if cipher.mode() == Mode::Pack => {
-                    return extract(cipher, leftover, body, dest, size, bytes).await;
-                }
                 Some(Ok(cipher)) => (0, cipher, leftover),
                 unopened => {
                     let raw = with_suffix(dest, ".part");
@@ -240,7 +235,7 @@ async fn download_sealed(url: &str, size: u64, dest: &Path, keyring: Arc<Keyring
         tokio::fs::File::create(&partial).await?
     };
     let mut writer = BufWriter::with_capacity(1 << 20, file);
-    pump(Decryptor::new(cipher, index), leftover, body, bytes, &mut Sink::File(&mut writer)).await?;
+    pump(Decryptor::new(cipher, index), leftover, body, bytes, &mut writer).await?;
     writer.flush().await?;
     writer.into_inner().sync_all().await?;
     let target = place(&partial, dest).await?;
@@ -248,82 +243,21 @@ async fn download_sealed(url: &str, size: u64, dest: &Path, keyring: Arc<Keyring
     Ok(Outcome::Decrypted(target))
 }
 
-/// Decrypts an archive while it downloads and unpacks it into a new folder named
-/// after it. The folder only appears once every chunk has been authenticated.
-async fn extract(
-    cipher: Cipher,
-    leftover: Bytes,
-    body: Body,
-    dest: &Path,
-    size: u64,
-    bytes: &AtomicU64,
-) -> Result<Outcome> {
-    let is_tar = dest.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("tar"));
-    let root = available(&if is_tar { dest.with_extension("") } else { dest.to_path_buf() });
-    let staging = with_suffix(&root, ".part");
-    if tokio::fs::try_exists(&staging).await? {
-        tokio::fs::remove_dir_all(&staging).await?;
-    }
-    tokio::fs::create_dir_all(&staging).await?;
-
-    let (sender, receiver) = mpsc::channel::<Vec<u8>>(16);
-    let worker = {
-        let staging = staging.clone();
-        tokio::task::spawn_blocking(move || pack::extract(ChannelReader::new(receiver), &staging))
-    };
-    let mut sink = Sink::Channel { sender, closed: false };
-    let pumped = pump(Decryptor::new(cipher, 0), leftover, body, bytes, &mut sink).await;
-    let closed = matches!(sink, Sink::Channel { closed: true, .. });
-    drop(sink);
-    let extracted = worker.await.map_err(|error| Error::Local(error.to_string()))?;
-    let result = match (pumped, extracted) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(_), Err(error)) if closed => Err(Error::Local(format!("解包失败：{error}"))),
-        (Err(error), _) => Err(error),
-        (Ok(()), Err(error)) => Err(Error::Local(format!("解包失败：{error}"))),
-    };
-    if let Err(error) = result {
-        let _ = tokio::fs::remove_dir_all(&staging).await;
-        return Err(error);
-    }
-    tokio::fs::rename(&staging, &root).await?;
-    bytes.store(size, Ordering::Relaxed);
-    Ok(Outcome::Decrypted(root))
-}
-
-/// Where decrypted content goes.
-enum Sink<'a> {
-    File(&'a mut BufWriter<tokio::fs::File>),
-    /// To the archive extractor; `closed` records that it stopped reading.
-    Channel { sender: mpsc::Sender<Vec<u8>>, closed: bool },
-}
-
-impl Sink<'_> {
-    async fn put(&mut self, plain: Vec<u8>) -> Result<()> {
-        match self {
-            Self::File(writer) => Ok(writer.write_all(&plain).await?),
-            Self::Channel { sender, closed } => sender.send(plain).await.map_err(|_| {
-                *closed = true;
-                Error::Local("解包已中止".into())
-            }),
-        }
-    }
-}
-
-/// Feeds `leftover` and then `body` through `decryptor`, handing authenticated
-/// plaintext to `sink`.
+/// Feeds `leftover` and then `body` through `decryptor`, writing authenticated
+/// plaintext to `writer`.
 async fn pump(
     mut decryptor: Decryptor,
     leftover: Bytes,
     mut body: Body,
     bytes: &AtomicU64,
-    sink: &mut Sink<'_>,
+    writer: &mut BufWriter<tokio::fs::File>,
 ) -> Result<()> {
     let mut plain = Vec::new();
     decryptor.update(&leftover, &mut plain)?;
     loop {
         if !plain.is_empty() {
-            sink.put(std::mem::take(&mut plain)).await?;
+            writer.write_all(&plain).await?;
+            plain.clear();
         }
         let Some(chunk) = body.next().await else {
             break;
@@ -334,7 +268,7 @@ async fn pump(
     }
     decryptor.finish(&mut plain)?;
     if !plain.is_empty() {
-        sink.put(plain).await?;
+        writer.write_all(&plain).await?;
     }
     Ok(())
 }
@@ -396,34 +330,6 @@ async fn place(partial: &Path, dest: &Path) -> Result<PathBuf> {
     Ok(target)
 }
 
-/// Blocking reader over plaintext sent from the download task.
-struct ChannelReader {
-    receiver: mpsc::Receiver<Vec<u8>>,
-    current: Vec<u8>,
-    pos: usize,
-}
-
-impl ChannelReader {
-    fn new(receiver: mpsc::Receiver<Vec<u8>>) -> Self {
-        Self { receiver, current: Vec::new(), pos: 0 }
-    }
-}
-
-impl Read for ChannelReader {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        while self.pos == self.current.len() {
-            match self.receiver.blocking_recv() {
-                Some(next) => (self.current, self.pos) = (next, 0),
-                None => return Ok(0),
-            }
-        }
-        let count = (self.current.len() - self.pos).min(out.len());
-        out[..count].copy_from_slice(&self.current[self.pos..self.pos + count]);
-        self.pos += count;
-        Ok(count)
-    }
-}
-
 async fn upload(
     client: &Client,
     name: &str,
@@ -474,7 +380,7 @@ fn prepare(content: Content, keyring: &Keyring) -> Result<(Open, u64)> {
         }
         Content::Sealed(path) => {
             let plain = std::fs::metadata(&path)?.len();
-            let cipher = keyring.seal(Mode::File)?;
+            let cipher = keyring.seal()?;
             let open: Open = Arc::new(move || {
                 let file = File::open(&path)?;
                 if file.metadata()?.len() != plain {
@@ -482,13 +388,6 @@ fn prepare(content: Content, keyring: &Keyring) -> Result<(Open, u64)> {
                 }
                 Ok(Box::new(Sealed::new(cipher.clone(), file, plain)) as Box<dyn ReadSeek>)
             });
-            (open, crypt::sealed_len(plain))
-        }
-        Content::Pack(layout) => {
-            let plain = layout.len();
-            let cipher = keyring.seal(Mode::Pack)?;
-            let open: Open =
-                Arc::new(move || Ok(Box::new(Sealed::new(cipher.clone(), layout.reader(), plain)) as Box<dyn ReadSeek>));
             (open, crypt::sealed_len(plain))
         }
     })
@@ -529,7 +428,7 @@ pub fn file_name(path: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
+    use std::io::{Read as _, Write as _};
 
     use super::*;
 
@@ -616,39 +515,6 @@ mod tests {
         let outcome = download_sealed(&serve(plain.clone()), plain.len() as u64, &dest, keyring, &bytes).await.unwrap();
         assert!(matches!(outcome, Outcome::Saved(_)));
         assert_eq!(std::fs::read(&dest).unwrap(), plain);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn archives_are_unpacked_once_authenticated() {
-        let dir = scratch("unpack");
-        let keyring = Arc::new(Keyring::new("correct horse battery", &[], [3; 16]));
-        let source = dir.join("photos");
-        std::fs::create_dir_all(source.join("trip")).unwrap();
-        std::fs::write(source.join("a.txt"), b"hello").unwrap();
-        std::fs::write(source.join("trip").join("b.bin"), vec![7u8; 150_000]).unwrap();
-        let (layout, _) = pack::Layout::scan(std::slice::from_ref(&source)).unwrap();
-        let sealed = sealed(Content::Pack(Arc::new(layout)), &keyring);
-        let bytes = AtomicU64::new(0);
-        let downloads = dir.join("downloads");
-        std::fs::create_dir_all(&downloads).unwrap();
-
-        let dest = downloads.join("photos.tar");
-        let outcome = download_sealed(&serve(sealed.clone()), sealed.len() as u64, &dest, keyring.clone(), &bytes)
-            .await
-            .unwrap();
-        let root = downloads.join("photos");
-        assert!(matches!(outcome, Outcome::Decrypted(ref path) if *path == root));
-        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"hello");
-        assert_eq!(std::fs::read(root.join("trip").join("b.bin")).unwrap(), vec![7u8; 150_000]);
-
-        let mut damaged = sealed.clone();
-        damaged[sealed.len() - 100] ^= 1;
-        let dest = downloads.join("damaged.tar");
-        let result = download_sealed(&serve(damaged), sealed.len() as u64, &dest, keyring, &bytes).await;
-        assert!(result.is_err());
-        assert!(!downloads.join("damaged").exists());
-        assert!(!downloads.join("damaged.part").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

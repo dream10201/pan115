@@ -238,7 +238,7 @@ impl DriveView {
         self.pick_upload(true, false, window, cx);
     }
 
-    /// Asks for files, or a folder when archiving, and uploads them.
+    /// Asks for files or folders and uploads them.
     fn pick_upload(&mut self, encrypt: bool, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
         if encrypt && self.transfers.read(cx).encryption().password.is_empty() {
             window.push_notification(Notification::warning("请先设置加密密码"), cx);
@@ -253,35 +253,31 @@ impl DriveView {
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picked.await {
-                this.update_in(cx, |this, window, cx| this.upload_paths(paths, encrypt, window, cx)).ok();
+                this.update(cx, |this, cx| this.upload_paths(paths, encrypt, cx)).ok();
             }
         })
         .detach();
     }
 
-    fn upload_paths(&mut self, paths: Vec<PathBuf>, encrypt: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn upload_paths(&mut self, paths: Vec<PathBuf>, encrypt: bool, cx: &mut Context<Self>) {
         let folder = self.folder(cx).id;
-        let skipped = self.transfers.update(cx, |transfers, cx| transfers.upload(paths, &folder, encrypt, cx));
-        if skipped > 0 {
-            window.push_notification(Notification::warning(format!("已跳过 {skipped} 个文件夹或无法读取的项目")), cx);
-        }
+        self.transfers.update(cx, |transfers, cx| transfers.upload(paths, &folder, encrypt, cx));
     }
 
-    /// Encrypted upload: a plain button, or a menu offering folders when archiving.
-    fn encrypt_upload_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        let button = Button::new("encrypt-upload").outline().icon(IconName::Lock).label("加密上传");
-        if !self.transfers.read(cx).encryption().pack {
-            return button
-                .on_click(cx.listener(|this, _, window, cx| this.encrypt_upload(&EncryptUpload, window, cx)))
-                .into_any_element();
-        }
+    /// An upload button whose menu picks either files or folders.
+    fn upload_button(&self, encrypt: bool, cx: &Context<Self>) -> AnyElement {
+        let button = if encrypt {
+            Button::new("encrypt-upload").outline().icon(IconName::Lock).label("加密上传")
+        } else {
+            Button::new("upload").primary().icon(IconName::Upload).label("上传")
+        };
         let view = cx.entity().downgrade();
         button
             .dropdown_menu(move |menu, _, _| {
                 let pick = |folders: bool| {
                     let view = view.clone();
                     move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
-                        view.update(cx, |this, cx| this.pick_upload(true, folders, window, cx)).ok();
+                        view.update(cx, |this, cx| this.pick_upload(encrypt, folders, window, cx)).ok();
                     }
                 };
                 menu.item(PopupMenuItem::new("选择文件…").icon(IconName::File).on_click(pick(false)))
@@ -304,7 +300,7 @@ impl DriveView {
         let parent = self.folder(cx).id;
         self.prompt_name("新建文件夹", "创建", String::new(), window, cx, move |this, name, window, cx| {
             let (client, parent) = (this.client.clone(), parent.clone());
-            ui::request(window, cx, async move { client.mkdir(&parent, &name).await }, |this, (), window, cx| {
+            ui::request(window, cx, async move { client.mkdir(&parent, &name).await }, |this, _, window, cx| {
                 this.reload(window, cx)
             });
         });
@@ -529,7 +525,6 @@ impl DriveView {
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selection = self.selection(cx);
-        let encrypt_upload = selection.is_empty().then(|| self.encrypt_upload_button(cx));
         let listing = self.table.read(cx).delegate();
         let searching = listing.query().is_some();
         let at_root = listing.trail().len() <= 1 && !searching;
@@ -537,14 +532,8 @@ impl DriveView {
         let commands = if selection.is_empty() {
             h_flex()
                 .gap_2()
-                .child(
-                    Button::new("upload")
-                        .primary()
-                        .icon(IconName::Upload)
-                        .label("上传")
-                        .on_click(cx.listener(|this, _, window, cx| this.upload(&Upload, window, cx))),
-                )
-                .children(encrypt_upload)
+                .child(self.upload_button(false, cx))
+                .child(self.upload_button(true, cx))
                 .child(
                     Button::new("new-folder")
                         .outline()
@@ -668,8 +657,8 @@ impl Render for DriveView {
             .on_action(cx.listener(Self::clear_selection))
             .on_action(cx.listener(Self::focus_search))
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().drop_target))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.upload_paths(paths.paths().to_vec(), false, window, cx)
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.upload_paths(paths.paths().to_vec(), false, cx)
             }))
             .child(self.render_header(cx))
             .child(self.render_toolbar(cx))

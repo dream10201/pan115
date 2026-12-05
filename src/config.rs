@@ -28,8 +28,6 @@ pub struct Encryption {
     pub retired: Vec<String>,
     /// Base64 Argon2 salt for new uploads, renewed with the password.
     pub salt: String,
-    /// Encrypted uploads are archived into one tar instead of sealed one by one.
-    pub pack: bool,
     pub auto_decrypt: bool,
 }
 
@@ -58,7 +56,6 @@ impl Default for Encryption {
             password: String::new(),
             retired: Vec::new(),
             salt: String::new(),
-            pack: false,
             auto_decrypt: true,
         }
     }

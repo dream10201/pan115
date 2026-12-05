@@ -55,7 +55,7 @@ impl Workspace {
                 TransfersEvent::UploadsSettled { folders } if !folders.is_empty() => this.load_user(window, cx),
                 TransfersEvent::UploadsSettled { .. } => {}
                 TransfersEvent::Skipped(count) => window.push_notification(
-                    Notification::warning(format!("打包时跳过了 {count} 个链接或特殊文件")),
+                    Notification::warning(format!("已跳过 {count} 个链接、特殊文件或无法读取的项目")),
                     cx,
                 ),
                 TransfersEvent::Failed(error) => ui::report(error, window, cx),
