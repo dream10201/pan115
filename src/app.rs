@@ -11,6 +11,7 @@ use crate::actions::{SignOut, ToggleTheme};
 use crate::api::{Client, Tokens};
 use crate::config::Config;
 use crate::login::{Authorized, LoginView};
+use crate::update;
 use crate::workspace::Workspace;
 
 pub struct AppRoot {
@@ -36,6 +37,7 @@ impl AppRoot {
             Some(tokens) => root.enter(tokens, window, cx),
             None => root.sign_in(window, cx),
         }
+        update::offer(window, cx);
         root
     }
 

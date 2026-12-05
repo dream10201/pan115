@@ -14,6 +14,7 @@ mod settings;
 mod transfers;
 mod trash;
 mod ui;
+mod update;
 mod workspace;
 
 use gpui_kit::component::{Theme, ThemeMode};

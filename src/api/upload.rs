@@ -207,7 +207,7 @@ pub fn range_sha1(mut content: impl Read + Seek, range: &str) -> Result<String> 
     Ok(hex(&Sha1::digest(&bytes)))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02X}")).collect()
 }
 
