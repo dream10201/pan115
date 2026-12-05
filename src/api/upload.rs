@@ -118,9 +118,11 @@ impl Client {
         decode(&self.post("/upload/init", params).await?["data"])
     }
 
-    pub async fn upload_credentials(&self) -> Result<(String, Credentials)> {
+    /// Upload credentials, reused from earlier uploads unless `fresh` is set.
+    pub async fn upload_credentials(&self, fresh: bool) -> Result<(String, Credentials)> {
         let cached = &self.session.upload_token.0;
-        if let Some((expires_at, endpoint, credentials)) = &*cached.lock().unwrap()
+        if !fresh
+            && let Some((expires_at, endpoint, credentials)) = &*cached.lock().unwrap()
             && expires_at - super::now() > TOKEN_MARGIN
         {
             return Ok((endpoint.clone(), credentials.clone()));
