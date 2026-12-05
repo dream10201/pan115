@@ -214,35 +214,25 @@ impl Client {
         let mut files = Vec::new();
         let mut pending = vec![(PathBuf::from(&folder.name), folder.id.clone())];
         while let Some((dir, cid)) = pending.pop() {
-            for entry in self.list_all(&cid).await? {
-                let path = dir.join(&entry.name);
-                if entry.is_dir {
-                    pending.push((path, entry.id));
-                } else {
-                    files.push((path, entry));
+            let mut offset = 0;
+            loop {
+                let page = self.list(&cid, offset, MAX_PAGE, Sort::default()).await?;
+                let fetched = page.entries.len() as u64;
+                for entry in page.entries {
+                    let path = dir.join(&entry.name);
+                    if entry.is_dir {
+                        pending.push((path, entry.id));
+                    } else {
+                        files.push((path, entry));
+                    }
+                }
+                offset += fetched;
+                if fetched == 0 || offset >= page.count {
+                    break;
                 }
             }
         }
         Ok(files)
-    }
-
-    /// Ids of the folders directly inside `parent`, by name.
-    pub async fn subfolders(&self, parent: &str) -> Result<HashMap<String, String>> {
-        let entries = self.list_all(parent).await?;
-        Ok(entries.into_iter().filter(|entry| entry.is_dir).map(|entry| (entry.name, entry.id)).collect())
-    }
-
-    /// Every entry directly inside `cid`.
-    async fn list_all(&self, cid: &str) -> Result<Vec<Entry>> {
-        let mut entries = Vec::new();
-        loop {
-            let page = self.list(cid, entries.len() as u64, MAX_PAGE, Sort::default()).await?;
-            let fetched = page.entries.len();
-            entries.extend(page.entries);
-            if fetched == 0 || entries.len() as u64 >= page.count {
-                return Ok(entries);
-            }
-        }
     }
 
     pub async fn trash(&self, offset: u64) -> Result<TrashPage> {

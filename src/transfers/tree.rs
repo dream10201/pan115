@@ -1,6 +1,5 @@
 //! Local files and folders picked for upload, and their folders on the drive.
 
-use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -55,32 +54,13 @@ impl Tree {
         tree
     }
 
-    /// Creates the folders under `root`, merging into folders of the same name that
-    /// already exist, and returns the drive id of each entry of [`Tree::dirs`].
+    /// Creates the folders under `root` and returns the drive id of each entry of
+    /// [`Tree::dirs`].
     pub async fn mirror(&self, client: &Client, root: &str) -> Result<Vec<String>> {
         let mut ids: Vec<String> = Vec::with_capacity(self.dirs.len());
-        let mut created = Vec::with_capacity(self.dirs.len());
-        let mut existing: HashMap<String, HashMap<String, String>> = HashMap::new();
         for dir in &self.dirs {
-            let (parent, parent_created) = match dir.parent {
-                Some(index) => (ids[index].clone(), created[index]),
-                None => (root.to_owned(), false),
-            };
-            if !parent_created && !existing.contains_key(&parent) {
-                existing.insert(parent.clone(), client.subfolders(&parent).await?);
-            }
-            let found = existing.get(&parent).and_then(|names| names.get(&dir.name)).cloned();
-            created.push(found.is_none());
-            let id = match found {
-                Some(id) => id,
-                None => {
-                    let id = client.mkdir(&parent, &dir.name).await?;
-                    if let Some(names) = existing.get_mut(&parent) {
-                        names.insert(dir.name.clone(), id.clone());
-                    }
-                    id
-                }
-            };
+            let parent = dir.parent.map_or(root, |index| ids[index].as_str());
+            let id = client.mkdir(parent, &dir.name).await?;
             ids.push(id);
         }
         Ok(ids)
