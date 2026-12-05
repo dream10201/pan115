@@ -85,7 +85,7 @@ impl UploadInit {
     pub fn target(&self, fallback_endpoint: &str) -> Target {
         let endpoint = if self.endpoint.is_empty() { fallback_endpoint } else { &self.endpoint };
         Target {
-            endpoint: endpoint.trim_end_matches('/').to_owned(),
+            endpoint: bucket_endpoint(endpoint, &self.bucket),
             bucket: self.bucket.clone(),
             object: self.object.clone(),
             callback: self.callback.callback.clone(),
@@ -118,11 +118,9 @@ impl Client {
         decode(&self.post("/upload/init", params).await?["data"])
     }
 
-    /// Upload credentials, reused from earlier uploads unless `fresh` is set.
-    pub async fn upload_credentials(&self, fresh: bool) -> Result<(String, Credentials)> {
+    pub async fn upload_credentials(&self) -> Result<(String, Credentials)> {
         let cached = &self.session.upload_token.0;
-        if !fresh
-            && let Some((expires_at, endpoint, credentials)) = &*cached.lock().unwrap()
+        if let Some((expires_at, endpoint, credentials)) = &*cached.lock().unwrap()
             && expires_at - super::now() > TOKEN_MARGIN
         {
             return Ok((endpoint.clone(), credentials.clone()));
@@ -138,6 +136,20 @@ impl Client {
         *cached.lock().unwrap() =
             expiry(&token.expiration).map(|expires_at| (expires_at, token.endpoint.clone(), credentials.clone()));
         Ok((token.endpoint, credentials))
+    }
+}
+
+/// The host serving `bucket`: Aliyun regional endpoints take the bucket as a
+/// subdomain, while 115's upload domains are already bound to one.
+fn bucket_endpoint(endpoint: &str, bucket: &str) -> String {
+    let endpoint = endpoint.trim_end_matches('/');
+    match endpoint.split_once("://") {
+        Some((scheme, host))
+            if !bucket.is_empty() && host.ends_with(".aliyuncs.com") && !host.starts_with(&format!("{bucket}.")) =>
+        {
+            format!("{scheme}://{bucket}.{host}")
+        }
+        _ => endpoint.to_owned(),
     }
 }
 
@@ -202,6 +214,14 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn puts_the_bucket_in_aliyun_hosts_only() {
+        let bound = "https://fhnfile.oss-cn-shenzhen.aliyuncs.com";
+        assert_eq!(bucket_endpoint("https://oss-cn-shenzhen.aliyuncs.com/", "fhnfile"), bound);
+        assert_eq!(bucket_endpoint(bound, "fhnfile"), bound);
+        assert_eq!(bucket_endpoint("https://up-file.115.com", "fhnfile"), "https://up-file.115.com");
+    }
 
     #[test]
     fn digests_match_reference_values() {

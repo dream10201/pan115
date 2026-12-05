@@ -20,7 +20,6 @@ use super::{Error, Result, check, http};
 const SINGLE_MAX: u64 = 64 << 20;
 const MIN_PART: u64 = 16 << 20;
 const MAX_PARTS: u64 = 9_000;
-const PARALLEL_PARTS: usize = 3;
 const CHUNK: usize = 256 << 10;
 const RETRIES: u32 = 3;
 const OCTET_STREAM: &str = "application/octet-stream";
@@ -73,7 +72,7 @@ type Headers = Vec<(&'static str, String)>;
 impl Oss<'_> {
     async fn multipart(&self, content: &Open, size: u64, progress: &Arc<AtomicU64>) -> Result<()> {
         let response = self
-            .request(Method::POST, "?uploads", OCTET_STREAM, &[])
+            .request(Method::POST, "?sequential&uploads", OCTET_STREAM, &[])
             .send()
             .await?;
         let body = finish(response).await?;
@@ -83,12 +82,11 @@ impl Oss<'_> {
 
         let part_size = MIN_PART.max(size.div_ceil(MAX_PARTS));
         let parts: Vec<(u64, String)> = stream::iter(1..=size.div_ceil(part_size))
-            .map(|number| {
+            .then(|number| {
                 let offset = (number - 1) * part_size;
                 let length = part_size.min(size - offset);
                 self.part(content, number, offset, length, &upload_id, progress)
             })
-            .buffered(PARALLEL_PARTS)
             .try_collect()
             .await?;
 

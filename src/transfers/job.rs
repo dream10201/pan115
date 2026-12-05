@@ -363,16 +363,8 @@ async fn upload(
     }
 
     meter.enter(Phase::Transferring);
-    let (endpoint, credentials) = client.upload_credentials(false).await?;
-    match oss::upload(&content, size, &init.target(&endpoint), &credentials, &meter.bytes).await {
-        // Cached credentials can be revoked before they expire.
-        Err(Error::Api { code: 403, .. }) => {
-            meter.enter(Phase::Transferring);
-            let (endpoint, credentials) = client.upload_credentials(true).await?;
-            oss::upload(&content, size, &init.target(&endpoint), &credentials, &meter.bytes).await?;
-        }
-        result => result?,
-    }
+    let (endpoint, credentials) = client.upload_credentials().await?;
+    oss::upload(&content, size, &init.target(&endpoint), &credentials, &meter.bytes).await?;
     Ok(Outcome::Uploaded)
 }
 
