@@ -21,6 +21,7 @@ icon_assets!(ExtraIcons, [
     FolderDown,
     FolderInput,
     FolderPlus,
+    Lock,
     LogOut,
     Pencil,
     QrCode,

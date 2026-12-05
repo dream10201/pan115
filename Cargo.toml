@@ -5,12 +5,15 @@ edition = "2024"
 description = "115 cloud drive desktop client"
 
 [dependencies]
+aes-gcm-siv = "0.12"
+argon2 = "0.6"
 base64 = "0.23"
 bytes = "1"
 chrono = "0.4"
 directories = "6"
 futures = "0.3"
 gpui-kit = "0.12"
+hkdf = "0.13"
 hmac = "0.13"
 qrcode = { version = "0.15", default-features = false }
 rand = "0.10"
@@ -19,6 +22,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.11"
 sha2 = "0.11"
+tar = "0.4"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
 
@@ -28,3 +32,9 @@ lto = "thin"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

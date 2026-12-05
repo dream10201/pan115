@@ -5,7 +5,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::sidebar::{Sidebar, SidebarFooter, SidebarGroup, SidebarHeader, SidebarMenu, SidebarMenuItem};
 use gpui_kit::component::badge::Badge;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyView, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _, Render, Styled as _, Subscription,
     Window, div,
@@ -18,7 +19,7 @@ use crate::drive::DriveView;
 use crate::offline::{Browse, OfflineView};
 use crate::transfers::{Transfers, TransfersEvent, TransfersView};
 use crate::trash::{Purged, TrashView};
-use crate::ui;
+use crate::{settings, ui};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -42,7 +43,7 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(client: Client, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let transfers = cx.new(|_| Transfers::new(client.clone(), Config::load().download_dir()));
+        let transfers = cx.new(|_| Transfers::new(client.clone(), &Config::load()));
         let drive = cx.new(|cx| DriveView::new(client.clone(), transfers.clone(), window, cx));
         let transfers_view = cx.new(|cx| TransfersView::new(transfers.clone(), cx));
         let offline = cx.new(|_| OfflineView::new(client.clone()));
@@ -53,6 +54,10 @@ impl Workspace {
             cx.subscribe_in(&transfers, window, |this, _, event, window, cx| match event {
                 TransfersEvent::UploadsSettled { folders } if !folders.is_empty() => this.load_user(window, cx),
                 TransfersEvent::UploadsSettled { .. } => {}
+                TransfersEvent::Skipped(count) => window.push_notification(
+                    Notification::warning(format!("打包时跳过了 {count} 个链接或特殊文件")),
+                    cx,
+                ),
                 TransfersEvent::Failed(error) => ui::report(error, window, cx),
             }),
             cx.subscribe_in(&offline, window, |this, _, Browse(folder), window, cx| {
@@ -180,6 +185,16 @@ impl Workspace {
                             .min_w_0()
                             .child(div().text_sm().font_medium().truncate().child(user.user_name.clone()))
                             .child(div().text_xs().text_color(muted).child(level)),
+                    )
+                    .child(
+                        Button::new("settings")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Settings)
+                            .tooltip("加密设置")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                settings::open(this.transfers.clone(), window, cx)
+                            })),
                     )
                     .child(
                         Button::new("toggle-theme")

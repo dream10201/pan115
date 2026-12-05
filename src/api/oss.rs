@@ -1,8 +1,7 @@
 //! Minimal Aliyun OSS client (V1 signatures with STS credentials and upload callbacks).
 
 use std::collections::BTreeMap;
-use std::io::SeekFrom;
-use std::path::Path;
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -15,8 +14,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, DATE, ETAG};
 use reqwest::{Body, Method, RequestBuilder, Response, StatusCode};
 use sha1::Sha1;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
-
+use super::upload::Open;
 use super::{Error, Result, check, http};
 
 const SINGLE_MAX: u64 = 64 << 20;
@@ -45,9 +43,9 @@ pub struct Credentials {
     pub rate: Option<u64>,
 }
 
-/// Uploads `path` to `target`, adding transferred bytes to `progress`.
+/// Uploads the `size` bytes of `content` to `target`, adding transferred bytes to `progress`.
 pub async fn upload(
-    path: &Path,
+    content: &Open,
     size: u64,
     target: &Target,
     credentials: &Credentials,
@@ -55,13 +53,13 @@ pub async fn upload(
 ) -> Result<()> {
     let oss = Oss { target, credentials };
     if size <= SINGLE_MAX {
-        let bytes = read(path, 0, size).await?;
+        let bytes = read(content, 0, size).await?;
         let mut headers = oss.callback();
         headers.extend(oss.traffic_limit());
         let response = oss.send(Method::PUT, "", &headers, bytes, progress).await?;
         verify_callback(&finish(response).await?)
     } else {
-        oss.multipart(path, size, progress).await
+        oss.multipart(content, size, progress).await
     }
 }
 
@@ -73,7 +71,7 @@ struct Oss<'a> {
 type Headers = Vec<(&'static str, String)>;
 
 impl Oss<'_> {
-    async fn multipart(&self, path: &Path, size: u64, progress: &Arc<AtomicU64>) -> Result<()> {
+    async fn multipart(&self, content: &Open, size: u64, progress: &Arc<AtomicU64>) -> Result<()> {
         let response = self
             .request(Method::POST, "?uploads", OCTET_STREAM, &[])
             .send()
@@ -88,7 +86,7 @@ impl Oss<'_> {
             .map(|number| {
                 let offset = (number - 1) * part_size;
                 let length = part_size.min(size - offset);
-                self.part(path, number, offset, length, &upload_id, progress)
+                self.part(content, number, offset, length, &upload_id, progress)
             })
             .buffered(PARALLEL_PARTS)
             .try_collect()
@@ -108,14 +106,14 @@ impl Oss<'_> {
 
     async fn part(
         &self,
-        path: &Path,
+        content: &Open,
         number: u64,
         offset: u64,
         length: u64,
         upload_id: &str,
         progress: &Arc<AtomicU64>,
     ) -> Result<(u64, String)> {
-        let bytes = read(path, offset, length).await?;
+        let bytes = read(content, offset, length).await?;
         let query = format!("?partNumber={number}&uploadId={upload_id}");
         let response = self
             .send(Method::PUT, &query, &self.traffic_limit(), bytes, progress)
@@ -226,11 +224,17 @@ fn counted(bytes: Bytes, progress: Arc<AtomicU64>, sent: Arc<AtomicU64>) -> Body
     }))
 }
 
-async fn read(path: &Path, offset: u64, length: u64) -> Result<Bytes> {
-    let mut file = tokio::fs::File::open(path).await?;
-    file.seek(SeekFrom::Start(offset)).await?;
-    let mut buffer = Vec::with_capacity(length as usize);
-    file.take(length).read_to_end(&mut buffer).await?;
+async fn read(content: &Open, offset: u64, length: u64) -> Result<Bytes> {
+    let open = content.clone();
+    let buffer = tokio::task::spawn_blocking(move || {
+        let mut reader = open()?;
+        reader.seek(SeekFrom::Start(offset))?;
+        let mut buffer = Vec::with_capacity(length as usize);
+        reader.take(length).read_to_end(&mut buffer)?;
+        Ok::<_, std::io::Error>(buffer)
+    })
+    .await
+    .map_err(|error| Error::Local(error.to_string()))??;
     if buffer.len() as u64 != length {
         return Err(Error::Local("文件在上传过程中被修改".into()));
     }

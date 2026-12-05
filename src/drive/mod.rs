@@ -12,12 +12,13 @@ use gpui_kit::component::breadcrumb::{Breadcrumb, BreadcrumbItem};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::table::{DataTable, TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, ExternalPaths, FocusHandle, Focusable, InteractiveElement as _,
+    AnyElement, App, AppContext as _, Context, Entity, ExternalPaths, FocusHandle, Focusable, InteractiveElement as _,
     IntoElement, KeyBinding, ParentElement as _, PathPromptOptions, Render, Styled as _, Subscription, Window,
     actions, div,
 };
@@ -25,7 +26,7 @@ use gpui_kit::{
 use crate::actions::primary;
 use crate::api::{Client, Crumb, Entry};
 use crate::transfers::{Transfers, TransfersEvent};
-use crate::ui;
+use crate::{settings, ui};
 use picker::FolderPicker;
 use table::FileTable;
 
@@ -36,6 +37,7 @@ actions!(
         GoUp,
         NewFolder,
         Upload,
+        EncryptUpload,
         Download,
         Rename,
         Delete,
@@ -58,6 +60,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-up", GoUp, Some(CONTEXT)),
         KeyBinding::new(primary!("shift-n"), NewFolder, Some(CONTEXT)),
         KeyBinding::new(primary!("o"), Upload, Some(CONTEXT)),
+        KeyBinding::new(primary!("shift-o"), EncryptUpload, Some(CONTEXT)),
         KeyBinding::new("f2", Rename, Some(CONTEXT)),
         KeyBinding::new("delete", Delete, Some(CONTEXT)),
         KeyBinding::new(primary!("a"), SelectAll, Some(CONTEXT)),
@@ -228,26 +231,63 @@ impl DriveView {
     }
 
     fn upload(&mut self, _: &Upload, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_upload(false, false, window, cx);
+    }
+
+    fn encrypt_upload(&mut self, _: &EncryptUpload, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_upload(true, false, window, cx);
+    }
+
+    /// Asks for files, or a folder when archiving, and uploads them.
+    fn pick_upload(&mut self, encrypt: bool, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if encrypt && self.transfers.read(cx).encryption().password.is_empty() {
+            window.push_notification(Notification::warning("请先设置加密密码"), cx);
+            settings::open(self.transfers.clone(), window, cx);
+            return;
+        }
         let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
+            files: !folders,
+            directories: folders,
             multiple: true,
-            prompt: Some("上传".into()),
+            prompt: Some(if encrypt { "加密上传" } else { "上传" }.into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picked.await {
-                this.update_in(cx, |this, window, cx| this.upload_paths(paths, window, cx)).ok();
+                this.update_in(cx, |this, window, cx| this.upload_paths(paths, encrypt, window, cx)).ok();
             }
         })
         .detach();
     }
 
-    fn upload_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    fn upload_paths(&mut self, paths: Vec<PathBuf>, encrypt: bool, window: &mut Window, cx: &mut Context<Self>) {
         let folder = self.folder(cx).id;
-        let skipped = self.transfers.update(cx, |transfers, cx| transfers.upload(paths, &folder, cx));
+        let skipped = self.transfers.update(cx, |transfers, cx| transfers.upload(paths, &folder, encrypt, cx));
         if skipped > 0 {
             window.push_notification(Notification::warning(format!("已跳过 {skipped} 个文件夹或无法读取的项目")), cx);
         }
+    }
+
+    /// Encrypted upload: a plain button, or a menu offering folders when archiving.
+    fn encrypt_upload_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let button = Button::new("encrypt-upload").outline().icon(IconName::Lock).label("加密上传");
+        if !self.transfers.read(cx).encryption().pack {
+            return button
+                .on_click(cx.listener(|this, _, window, cx| this.encrypt_upload(&EncryptUpload, window, cx)))
+                .into_any_element();
+        }
+        let view = cx.entity().downgrade();
+        button
+            .dropdown_menu(move |menu, _, _| {
+                let pick = |folders: bool| {
+                    let view = view.clone();
+                    move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
+                        view.update(cx, |this, cx| this.pick_upload(true, folders, window, cx)).ok();
+                    }
+                };
+                menu.item(PopupMenuItem::new("选择文件…").icon(IconName::File).on_click(pick(false)))
+                    .item(PopupMenuItem::new("选择文件夹…").icon(IconName::FolderClosed).on_click(pick(true)))
+            })
+            .into_any_element()
     }
 
     fn download(&mut self, _: &Download, _: &mut Window, cx: &mut Context<Self>) {
@@ -489,6 +529,7 @@ impl DriveView {
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let selection = self.selection(cx);
+        let encrypt_upload = selection.is_empty().then(|| self.encrypt_upload_button(cx));
         let listing = self.table.read(cx).delegate();
         let searching = listing.query().is_some();
         let at_root = listing.trail().len() <= 1 && !searching;
@@ -503,6 +544,7 @@ impl DriveView {
                         .label("上传")
                         .on_click(cx.listener(|this, _, window, cx| this.upload(&Upload, window, cx))),
                 )
+                .children(encrypt_upload)
                 .child(
                     Button::new("new-folder")
                         .outline()
@@ -615,6 +657,7 @@ impl Render for DriveView {
             .on_action(cx.listener(Self::go_up))
             .on_action(cx.listener(Self::new_folder))
             .on_action(cx.listener(Self::upload))
+            .on_action(cx.listener(Self::encrypt_upload))
             .on_action(cx.listener(Self::download))
             .on_action(cx.listener(Self::rename))
             .on_action(cx.listener(Self::delete))
@@ -626,7 +669,7 @@ impl Render for DriveView {
             .on_action(cx.listener(Self::focus_search))
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().drop_target))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.upload_paths(paths.paths().to_vec(), window, cx)
+                this.upload_paths(paths.paths().to_vec(), false, window, cx)
             }))
             .child(self.render_header(cx))
             .child(self.render_toolbar(cx))

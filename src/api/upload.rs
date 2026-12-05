@@ -1,9 +1,7 @@
 //! Upload scheduling: hashing, instant-upload check and object-storage credentials.
 
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Deserialize;
@@ -14,6 +12,12 @@ use super::oss::{Credentials, Target};
 use super::{Client, Error, Result, decode, params};
 
 const PREID_LEN: u64 = 128 * 1024;
+
+pub trait ReadSeek: Read + Seek + Send {}
+impl<T: Read + Seek + Send> ReadSeek for T {}
+
+/// Opens a fresh reader over the bytes to upload. Blocking.
+pub type Open = Arc<dyn Fn() -> io::Result<Box<dyn ReadSeek>> + Send + Sync>;
 const TOKEN_MARGIN: i64 = 15 * 60;
 
 /// Upper-case SHA-1 of the whole file and of its first 128 KiB.
@@ -149,15 +153,14 @@ fn expiry(value: &str) -> Option<i64> {
     Some(time.and_utc().timestamp() - 8 * 3600)
 }
 
-/// Hashes `path`, adding every processed byte to `progress`. Blocking.
-pub fn digest(path: &Path, progress: &AtomicU64) -> io::Result<Digest> {
-    let mut file = File::open(path)?;
+/// Hashes `content`, adding every processed byte to `progress`. Blocking.
+pub fn digest(mut content: impl Read, progress: &AtomicU64) -> io::Result<Digest> {
     let mut whole = Sha1::new();
     let mut head = Sha1::new();
     let mut seen = 0u64;
     let mut buffer = vec![0; 1 << 20];
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = content.read(&mut buffer)?;
         if read == 0 {
             break;
         }
@@ -176,7 +179,7 @@ pub fn digest(path: &Path, progress: &AtomicU64) -> io::Result<Digest> {
 }
 
 /// Upper-case SHA-1 of the inclusive byte range `"start-end"` requested by the server. Blocking.
-pub fn range_sha1(path: &Path, range: &str) -> Result<String> {
+pub fn range_sha1(mut content: impl Read + Seek, range: &str) -> Result<String> {
     let invalid = || Error::Local(format!("无效的校验范围：{range}"));
     let (start, end) = range.split_once('-').ok_or_else(invalid)?;
     let start: u64 = start.trim().parse().map_err(|_| invalid())?;
@@ -184,10 +187,9 @@ pub fn range_sha1(path: &Path, range: &str) -> Result<String> {
     if end < start {
         return Err(invalid());
     }
-    let mut file = File::open(path)?;
-    file.seek(SeekFrom::Start(start))?;
+    content.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
-    file.take(end - start + 1).read_to_end(&mut bytes)?;
+    content.take(end - start + 1).read_to_end(&mut bytes)?;
     Ok(hex(&Sha1::digest(&bytes)))
 }
 
@@ -201,15 +203,13 @@ mod tests {
 
     #[test]
     fn digests_match_reference_values() {
-        let path = std::env::temp_dir().join("pan115-digest-test");
-        std::fs::write(&path, b"hello world").unwrap();
+        let content = io::Cursor::new(b"hello world");
         let progress = AtomicU64::new(0);
-        let digest = digest(&path, &progress).unwrap();
+        let digest = digest(content.clone(), &progress).unwrap();
         assert_eq!(digest.sha1, "2AAE6C35C94FCFB415DBE95F408B9CE91EE846ED");
         assert_eq!(digest.preid, digest.sha1);
         assert_eq!(progress.load(Ordering::Relaxed), 11);
-        assert_eq!(range_sha1(&path, "0-4").unwrap(), hex(&Sha1::digest(b"hello")));
-        std::fs::remove_file(path).unwrap();
+        assert_eq!(range_sha1(content, "0-4").unwrap(), hex(&Sha1::digest(b"hello")));
     }
 
     #[test]

@@ -146,6 +146,7 @@ fn render_row(transfer: &Transfer, cx: &Context<TransfersView>) -> AnyElement {
     let id = transfer.id();
 
     let (icon, tint): (IconName, Hsla) = match job {
+        Job::Upload { .. } if job.is_encrypted() => (IconName::Lock, theme.success),
         Job::Upload { .. } => (IconName::Upload, theme.success),
         Job::Download { .. } => (IconName::Download, theme.primary),
     };
@@ -159,6 +160,11 @@ fn render_row(transfer: &Transfer, cx: &Context<TransfersView>) -> AnyElement {
         ),
         Status::Running => (format!("{} / {}", ui::human_size(bytes), ui::human_size(total)).into(), theme.muted_foreground),
         Status::Done(Outcome::Instant) => (format!("{} · 秒传完成", ui::human_size(total)).into(), theme.success),
+        Status::Done(Outcome::Uploaded) if job.is_encrypted() => {
+            (format!("{} · 已加密上传", ui::human_size(total)).into(), theme.success)
+        }
+        Status::Done(Outcome::Decrypted(_)) => (format!("{} · 已解密", ui::human_size(total)).into(), theme.success),
+        Status::Done(Outcome::Locked(_, reason)) => (format!("已下载，未解密：{reason}").into(), theme.warning),
         Status::Done(_) => (format!("{} · 已完成", ui::human_size(total)).into(), theme.success),
         Status::Failed(error) => (error.clone(), theme.danger),
         Status::Canceled => ("已取消".into(), theme.muted_foreground),
@@ -241,7 +247,7 @@ fn row_button(
 
 fn saved_dir(transfer: &Transfer) -> Option<std::path::PathBuf> {
     match transfer.status() {
-        Status::Done(Outcome::Saved(path)) => Some(path.clone()),
+        Status::Done(Outcome::Saved(path) | Outcome::Decrypted(path) | Outcome::Locked(path, _)) => Some(path.clone()),
         _ => None,
     }
 }

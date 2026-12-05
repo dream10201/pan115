@@ -7,15 +7,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use gpui_kit::{AsyncApp, Context, EventEmitter, SharedString, Task, WeakEntity};
 use tokio::sync::Semaphore;
 
 use crate::api::{Client, Entry, Error};
-use crate::config::Config;
+use crate::config::{Config, Encryption};
+use crate::crypt::{self, Keyring, pack};
 use crate::runtime;
 
 pub use job::{Job, Outcome, Phase};
-use job::Meter;
+use job::{Content, Meter};
 pub use view::TransfersView;
 
 const CONCURRENCY: usize = 3;
@@ -29,6 +32,8 @@ pub struct Transfers {
     next_id: TransferId,
     slots: Arc<Semaphore>,
     download_dir: PathBuf,
+    encryption: Encryption,
+    keyring: Arc<Keyring>,
     uploaded_to: Vec<String>,
     ticking: bool,
     _ticker: Option<Task<()>>,
@@ -57,6 +62,8 @@ pub enum Status {
 pub enum TransfersEvent {
     /// The last running upload finished; `folders` received files since the previous one.
     UploadsSettled { folders: Vec<String> },
+    /// Links and special files left out of an archive.
+    Skipped(usize),
     Failed(Error),
 }
 
@@ -125,13 +132,15 @@ impl Transfer {
 }
 
 impl Transfers {
-    pub fn new(client: Client, download_dir: PathBuf) -> Self {
+    pub fn new(client: Client, config: &Config) -> Self {
         Self {
             client,
             items: Vec::new(),
             next_id: 0,
             slots: Arc::new(Semaphore::new(CONCURRENCY)),
-            download_dir,
+            download_dir: config.download_dir(),
+            keyring: Arc::new(keyring(&config.encryption)),
+            encryption: config.encryption.clone(),
             uploaded_to: Vec::new(),
             ticking: false,
             _ticker: None,
@@ -144,6 +153,20 @@ impl Transfers {
 
     pub fn download_dir(&self) -> &Path {
         &self.download_dir
+    }
+
+    pub fn encryption(&self) -> &Encryption {
+        &self.encryption
+    }
+
+    /// Saves new encryption settings; transfers already running keep the old ones.
+    pub fn set_encryption(&mut self, encryption: Encryption, cx: &mut Context<Self>) -> std::io::Result<()> {
+        let saved = encryption.clone();
+        Config::update(|config| config.encryption = saved)?;
+        self.keyring = Arc::new(keyring(&encryption));
+        self.encryption = encryption;
+        cx.notify();
+        Ok(())
     }
 
     pub fn active_count(&self) -> usize {
@@ -194,13 +217,24 @@ impl Transfers {
         }
     }
 
-    /// Queues uploads of regular files into `folder`, returning how many were skipped.
-    pub fn upload(&mut self, paths: Vec<PathBuf>, folder: &str, cx: &mut Context<Self>) -> usize {
+    /// Queues uploads into `folder`, returning how many items were skipped. Plain and
+    /// one-by-one encrypted uploads take regular files only; encrypted archives take
+    /// files and folders and are laid out in the background.
+    pub fn upload(&mut self, paths: Vec<PathBuf>, folder: &str, encrypt: bool, cx: &mut Context<Self>) -> usize {
+        if encrypt && self.encryption.pack {
+            self.upload_pack(paths, folder.to_owned(), cx);
+            return 0;
+        }
         let mut skipped = 0;
         let jobs = paths
             .into_iter()
             .filter_map(|path| match std::fs::metadata(&path) {
-                Ok(meta) if meta.is_file() => Some(Job::Upload { size: meta.len(), path, folder: folder.to_owned() }),
+                Ok(meta) if meta.is_file() => Some(Job::Upload {
+                    name: job::file_name(&path),
+                    size: if encrypt { crypt::sealed_len(meta.len()) } else { meta.len() },
+                    content: if encrypt { Content::Sealed(path) } else { Content::Plain(path) },
+                    folder: folder.to_owned(),
+                }),
                 _ => {
                     skipped += 1;
                     None
@@ -209,6 +243,33 @@ impl Transfers {
             .collect();
         self.enqueue(jobs, cx);
         skipped
+    }
+
+    fn upload_pack(&mut self, paths: Vec<PathBuf>, folder: String, cx: &mut Context<Self>) {
+        let Some(name) = pack_name(&paths) else {
+            return;
+        };
+        let scan = runtime::spawn(async move {
+            tokio::task::spawn_blocking(move || pack::Layout::scan(&paths))
+                .await
+                .map_err(|error| Error::Local(error.to_string()))?
+                .map_err(Error::from)
+        });
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = scan.await;
+            this.update(cx, |this, cx| match result {
+                Ok((layout, skipped)) => {
+                    if skipped > 0 {
+                        cx.emit(TransfersEvent::Skipped(skipped));
+                    }
+                    let size = crypt::sealed_len(layout.len());
+                    this.enqueue(vec![Job::Upload { name, content: Content::Pack(Arc::new(layout)), folder, size }], cx);
+                }
+                Err(error) => cx.emit(TransfersEvent::Failed(error)),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn enqueue(&mut self, jobs: Vec<Job>, cx: &mut Context<Self>) {
@@ -244,6 +305,8 @@ impl Transfers {
             self.client.clone(),
             transfer.meter.clone(),
             self.slots.clone(),
+            self.keyring.clone(),
+            self.encryption.auto_decrypt,
         ));
         transfer._task = Some(cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let result = work.await;
@@ -330,5 +393,29 @@ impl Transfers {
                 }
             }
         }));
+    }
+}
+
+/// Upload keys for `encryption`; a missing or damaged salt is replaced for this session.
+fn keyring(encryption: &Encryption) -> Keyring {
+    let salt = BASE64
+        .decode(&encryption.salt)
+        .ok()
+        .and_then(|salt| <[u8; 16]>::try_from(salt).ok())
+        .unwrap_or_else(rand::random);
+    Keyring::new(&encryption.password, &encryption.retired, salt)
+}
+
+/// A fresh Argon2 salt in its stored form.
+pub fn new_salt() -> String {
+    BASE64.encode(rand::random::<[u8; 16]>())
+}
+
+/// Name of the archive holding `paths`.
+fn pack_name(paths: &[PathBuf]) -> Option<String> {
+    match paths {
+        [] => None,
+        [only] => Some(format!("{}.tar", job::file_name(only))),
+        [first, ..] => Some(format!("{} 等 {} 项.tar", job::file_name(first), paths.len())),
     }
 }
